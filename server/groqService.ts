@@ -64,7 +64,11 @@ import {
   resolveEnvGroqModel,
   type AIProviderSettings,
 } from './aiProviderConfig.ts';
-import { getPlatformCredential } from './platformSecretsVault.ts';
+import {
+  getPlatformCredential,
+  getPlatformCredentialDiagnostics,
+  normalizePlatformCredentialValue,
+} from './platformSecretsVault.ts';
 import {
   getSalesAgentControlConfig,
   type SalesAgentControlConfig,
@@ -200,10 +204,11 @@ export function getConfiguredGroqModel(settings?: Partial<AIProviderSettings>): 
 }
 
 export function sanitizeGroqApiKey(raw: string | undefined | null): string {
-  return String(raw || '')
-    .trim()
-    .replace(/^(["'])([\s\S]*)\1$/, '$2')
-    .trim();
+  return normalizePlatformCredentialValue('GROQ_API_KEY', raw);
+}
+
+export function getGroqKeyDiagnostics() {
+  return getPlatformCredentialDiagnostics('GROQ_API_KEY');
 }
 
 export function isGroqReasoningModel(model: string): boolean {

@@ -273,19 +273,31 @@ export function LandingPage() {
               </p>
 
               <div className="flex flex-col sm:flex-row gap-3.5 pt-1">
-                <AppLink
-                  to="/register"
-                  className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] text-white font-semibold text-base transition-colors shadow-sm whitespace-nowrap group"
-                >
-                  ফ্রি অ্যাকাউন্ট খুলুন
-                  <ArrowRight size={18} className="transition-transform duration-200 group-hover:translate-x-0.5" />
-                </AppLink>
-                <AppLink
-                  to="/dashboard"
-                  className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-white border border-gray-200 hover:border-[#D9571A]/40 hover:bg-[#FFF5EE] text-gray-800 font-semibold text-base transition-colors whitespace-nowrap"
-                >
-                  ড্যাশবোর্ড দেখুন
-                </AppLink>
+                {isSignedIn ? (
+                  <AppLink
+                    to="/dashboard"
+                    className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] text-white font-semibold text-base transition-colors shadow-sm whitespace-nowrap group"
+                  >
+                    ড্যাশবোর্ডে যান
+                    <ArrowRight size={18} className="transition-transform duration-200 group-hover:translate-x-0.5" />
+                  </AppLink>
+                ) : (
+                  <>
+                    <AppLink
+                      to="/register"
+                      className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] text-white font-semibold text-base transition-colors shadow-sm whitespace-nowrap group"
+                    >
+                      ফ্রি অ্যাকাউন্ট খুলুন
+                      <ArrowRight size={18} className="transition-transform duration-200 group-hover:translate-x-0.5" />
+                    </AppLink>
+                    <AppLink
+                      to="/login"
+                      className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-white border border-gray-200 hover:border-[#D9571A]/40 hover:bg-[#FFF5EE] text-gray-800 font-semibold text-base transition-colors whitespace-nowrap"
+                    >
+                      লগইন করুন
+                    </AppLink>
+                  </>
+                )}
               </div>
 
               <div className="pt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-gray-500">

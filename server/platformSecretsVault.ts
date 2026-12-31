@@ -185,7 +185,92 @@ function decryptValue(blob: VaultEncryptedBlob): string | null {
 const g = globalThis as unknown as {
   __spPlatformVaultCache?: Partial<Record<PlatformCredentialKey, { value: string; updatedAt: string; updatedBy: string }>>;
   __spPlatformVaultLoaded?: boolean;
+  __spPlatformVaultHydratedAt?: number;
 };
+
+const API_TOKEN_KEYS = new Set<PlatformCredentialKey>([
+  'GROQ_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'UDDOKTAPAY_API_KEY',
+]);
+
+function stripOuterQuotes(raw: string): string {
+  let s = raw.trim();
+  while (s.length >= 2) {
+    const first = s[0];
+    const last = s[s.length - 1];
+    if (
+      (first === '"' && last === '"') ||
+      (first === "'" && last === "'") ||
+      (first === '`' && last === '`') ||
+      (first === '“' && last === '”') ||
+      (first === '‘' && last === '’')
+    ) {
+      s = s.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+  return s;
+}
+
+export function normalizePlatformCredentialValue(
+  key: PlatformCredentialKey,
+  rawValue: string | undefined | null
+): string {
+  let s = stripOuterQuotes(String(rawValue || ''));
+  if (!s) return '';
+
+  // Strip accidental `KEY_NAME=value` paste (e.g. `GROQ_API_KEY=gsk_...`)
+  const envPrefix = new RegExp(`^(?:export\\s+)?${key}\\s*=\\s*`, 'i');
+  if (envPrefix.test(s)) {
+    s = stripOuterQuotes(s.replace(envPrefix, ''));
+  }
+
+  // Strip accidental `Bearer ` prefix on API keys
+  if (API_TOKEN_KEYS.has(key) || key.endsWith('_SECRET') || key.endsWith('_TOKEN')) {
+    if (/^bearer\s+/i.test(s)) {
+      s = stripOuterQuotes(s.replace(/^bearer\s+/i, ''));
+    }
+  }
+
+  if (API_TOKEN_KEYS.has(key)) {
+    s = s.replace(/\s+/g, '');
+  }
+
+  return s.trim();
+}
+
+export function isApiKeyPlaceholder(value: string): boolean {
+  const lower = value.trim().toLowerCase();
+  if (!lower) return true;
+  if (/^(?:gsk_x+|sk-x+|aiza[x_]+|your[_-]|paste[_-]|replace[_-]|dummy|placeholder|changeme|example)/i.test(lower)) {
+    return true;
+  }
+  if (/^(.)\1{12,}$/.test(lower) || /xxx{3,}/i.test(lower)) {
+    return true;
+  }
+  return false;
+}
+
+export function isPlatformApiKeyFormatValid(
+  key: 'GROQ_API_KEY' | 'OPENAI_API_KEY' | 'GEMINI_API_KEY',
+  value: string
+): boolean {
+  const v = normalizePlatformCredentialValue(key, value);
+  if (!v || isApiKeyPlaceholder(v)) return false;
+  if (key === 'GROQ_API_KEY') {
+    return /^gsk_[A-Za-z0-9_-]{20,}$/.test(v);
+  }
+  if (key === 'OPENAI_API_KEY') {
+    return /^sk-[A-Za-z0-9_-]{20,}$/.test(v);
+  }
+  if (key === 'GEMINI_API_KEY') {
+    return /^AIza[A-Za-z0-9_-]{20,}$/.test(v);
+  }
+  return v.length >= 16;
+}
 
 function readVaultFromDisk(): LocalVaultFile {
   const filePath = getVaultFilePath();
@@ -218,9 +303,10 @@ function ensureLocalCacheLoaded() {
     const key = k as PlatformCredentialKey;
     if (!SPEC_BY_KEY.has(key) || !blob) continue;
     const dec = decryptValue(blob);
-    if (dec && dec.trim()) {
+    const normalized = dec ? normalizePlatformCredentialValue(key, dec) : '';
+    if (normalized) {
       cache[key] = {
-        value: dec.trim(),
+        value: normalized,
         updatedAt: blob.updatedAt || '',
         updatedBy: blob.updatedBy || '',
       };
@@ -234,15 +320,21 @@ function ensureLocalCacheLoaded() {
 export function clearPlatformSecretsCache(): void {
   g.__spPlatformVaultLoaded = false;
   g.__spPlatformVaultCache = undefined;
+  g.__spPlatformVaultHydratedAt = undefined;
 }
 
 export async function hydratePlatformSecretsFromFirestore(
-  ctx?: ServerFirestoreContext | null
+  ctx?: ServerFirestoreContext | null,
+  force = false
 ): Promise<boolean> {
+  if (!force && g.__spPlatformVaultHydratedAt && Date.now() - g.__spPlatformVaultHydratedAt < 60_000) {
+    return true;
+  }
   const fsCtx = ctx ?? (await getAdminContext().catch(() => null));
   if (!fsCtx) return false;
   try {
     const doc = await fsGetDoc(fsCtx, 'systemConfigSecrets/platformApis').catch(() => null);
+    g.__spPlatformVaultHydratedAt = Date.now();
     if (!doc || typeof doc.entriesJson !== 'string') return false;
     const entries = JSON.parse(doc.entriesJson) as Partial<Record<PlatformCredentialKey, VaultEncryptedBlob>>;
     if (!entries || typeof entries !== 'object') return false;
@@ -253,9 +345,10 @@ export async function hydratePlatformSecretsFromFirestore(
       if (!SPEC_BY_KEY.has(key) || !blob) continue;
       if (!cache[key]) {
         const dec = decryptValue(blob);
-        if (dec && dec.trim()) {
+        const normalized = dec ? normalizePlatformCredentialValue(key, dec) : '';
+        if (normalized) {
           cache[key] = {
-            value: dec.trim(),
+            value: normalized,
             updatedAt: blob.updatedAt || '',
             updatedBy: blob.updatedBy || '',
           };
@@ -280,17 +373,16 @@ export async function hydratePlatformSecretsFromFirestore(
  */
 function readEnvForPlatformKey(key: PlatformCredentialKey): string {
   if (key === 'META_VERIFY_TOKEN') {
-    return getMetaVerifyTokenEnv();
+    return normalizePlatformCredentialValue(key, getMetaVerifyTokenEnv());
   }
-  const raw = (process.env[key] || '').trim();
-  return raw.replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
+  return normalizePlatformCredentialValue(key, process.env[key]);
 }
 
 export function getPlatformCredential(key: PlatformCredentialKey): string {
   const cache = ensureLocalCacheLoaded();
   const fromVault = cache[key]?.value;
   if (fromVault && fromVault.trim()) {
-    return fromVault.trim();
+    return normalizePlatformCredentialValue(key, fromVault);
   }
   const fromEnv = readEnvForPlatformKey(key);
   if (fromEnv) return fromEnv;
@@ -301,14 +393,58 @@ export function isPlatformCredentialConfigured(key: PlatformCredentialKey): bool
   return Boolean(getPlatformCredential(key));
 }
 
+export function getPlatformCredentialDiagnostics(key: PlatformCredentialKey): {
+  configured: boolean;
+  source: 'admin_vault' | 'env' | 'default' | 'none';
+  formatValid: boolean;
+} {
+  const cache = ensureLocalCacheLoaded();
+  const fromVault = cache[key]?.value ? normalizePlatformCredentialValue(key, cache[key]?.value) : '';
+  const fromEnv = readEnvForPlatformKey(key);
+  const def = SPEC_BY_KEY.get(key)?.defaultValue || '';
+  const resolved = fromVault || fromEnv || def;
+  const source: 'admin_vault' | 'env' | 'default' | 'none' = fromVault
+    ? 'admin_vault'
+    : fromEnv
+    ? 'env'
+    : def
+    ? 'default'
+    : 'none';
+
+  let formatValid = Boolean(resolved);
+  if (key === 'GROQ_API_KEY' || key === 'OPENAI_API_KEY' || key === 'GEMINI_API_KEY') {
+    formatValid = isPlatformApiKeyFormatValid(key, resolved);
+  }
+  return {
+    configured: Boolean(fromVault || fromEnv),
+    source,
+    formatValid,
+  };
+}
+
 function validateCredentialValue(key: PlatformCredentialKey, rawValue: string): string | null {
-  const v = rawValue.trim();
+  const v = normalizePlatformCredentialValue(key, rawValue);
   if (!v) return '';
   if (v.length > 1000) {
     throw new Error(`${key} মানটি সর্বোচ্চ ১০০০ অক্ষরের মধ্যে হতে হবে।`);
   }
   if (/[\u0000\r\n]/.test(v)) {
     throw new Error(`${key} মানে অবৈধ অক্ষর পাওয়া গেছে।`);
+  }
+  if (key === 'GROQ_API_KEY') {
+    if (isApiKeyPlaceholder(v) || !v.startsWith('gsk_') || v.length < 24) {
+      throw new Error('GROQ_API_KEY অবশ্যই বৈধ "gsk_..." ফরম্যাটের হতে হবে (প্লেসহোল্ডার বা অসম্পূর্ণ কী নয়)।');
+    }
+  }
+  if (key === 'OPENAI_API_KEY') {
+    if (isApiKeyPlaceholder(v) || !v.startsWith('sk-') || v.length < 24) {
+      throw new Error('OPENAI_API_KEY অবশ্যই বৈধ "sk-..." ফরম্যাটের হতে হবে।');
+    }
+  }
+  if (key === 'GEMINI_API_KEY') {
+    if (isApiKeyPlaceholder(v) || !v.startsWith('AIza') || v.length < 24) {
+      throw new Error('GEMINI_API_KEY অবশ্যই বৈধ "AIza..." ফরম্যাটের হতে হবে।');
+    }
   }
   if (key === 'UDDOKTAPAY_BASE_URL' || key === 'BKASH_BASE_URL' || key === 'META_REDIRECT_URI') {
     let parsed: URL;

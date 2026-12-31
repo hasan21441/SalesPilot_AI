@@ -570,6 +570,8 @@ export async function createApp() {
             geminiModel: aiReadiness.geminiModel,
             openaiKeyConfigured: aiReadiness.openaiKeyConfigured,
             groqKeyConfigured: aiReadiness.groqKeyConfigured,
+            groqKeySource: aiReadiness.groqKeySource,
+            groqKeyFormatValid: aiReadiness.groqKeyFormatValid,
             geminiKeyConfigured: aiReadiness.geminiKeyConfigured,
           }
         : undefined,
@@ -3224,15 +3226,20 @@ export async function createApp() {
           })
         );
         const httpStatus =
-          result.errorCode === 'ASSISTANT_QUOTA_EXCEEDED' || result.errorCode === 'GROQ_RATE_LIMIT'
+          result.errorCode === 'ASSISTANT_QUOTA_EXCEEDED' ||
+          result.errorCode === 'GROQ_RATE_LIMIT' ||
+          result.errorCode === 'OPENAI_RATE_LIMIT' ||
+          result.errorCode === 'GEMINI_QUOTA'
             ? 429
             : result.errorCode === 'INSUFFICIENT_CREDITS'
             ? 402
             : result.errorCode === 'EMPTY_INPUT'
             ? 400
-            : result.errorCode === 'ASSISTANT_DISABLED' || result.errorCode === 'MAINTENANCE_MODE'
-            ? 503
-            : result.errorCode === 'GROQ_KEY_MISSING'
+            : result.errorCode === 'ASSISTANT_DISABLED' ||
+              result.errorCode === 'MAINTENANCE_MODE' ||
+              result.errorCode === 'GROQ_KEY_MISSING' ||
+              result.errorCode === 'OPENAI_KEY_MISSING' ||
+              result.errorCode === 'GEMINI_KEY_MISSING'
             ? 503
             : mapAIErrorToHttpStatus(result.errorCode);
         res.status(httpStatus).json({

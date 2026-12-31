@@ -24,7 +24,10 @@ import {
   ingestGroqKnowledge,
   isGroqConfigured,
 } from './groqService.ts';
-import { getPlatformCredential } from './platformSecretsVault.ts';
+import {
+  getPlatformCredential,
+  hydratePlatformSecretsFromFirestore,
+} from './platformSecretsVault.ts';
 import {
   getAIProviderSettings,
   getSafeAIProviderStatus,
@@ -86,6 +89,7 @@ function logAIFailure(fields: Record<string, unknown>) {
 }
 
 export async function getAIProviderReadiness(ctx?: ServerFirestoreContext | null) {
+  await hydratePlatformSecretsFromFirestore(ctx).catch(() => false);
   const settings = await getAIProviderSettings(ctx);
   return {
     ...getSafeAIProviderStatus(settings),

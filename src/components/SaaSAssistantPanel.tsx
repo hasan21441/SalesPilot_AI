@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { isPrimaryAdminEmail } from '../services/adminClient';
 import { AppLink } from './AppLink';
 import {
   AnimatedDrawer,
@@ -90,6 +91,7 @@ export function SaaSAssistantPanel() {
   const [sending, setSending] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
   const [input, setInput] = useState('');
 
@@ -162,6 +164,7 @@ export function SaaSAssistantPanel() {
       sendingRef.current = true;
       setActiveTab('chat');
       setErrorText(null);
+      setErrorCode(null);
       setLastFailedPrompt(null);
       setInput('');
       setStreamingText('');
@@ -225,6 +228,7 @@ export function SaaSAssistantPanel() {
               setQuota(errPayload.quota);
             }
             setErrorText(errPayload.error);
+            setErrorCode(errPayload.errorCode || null);
             setLastFailedPrompt(trimmed);
           },
         });
@@ -239,6 +243,7 @@ export function SaaSAssistantPanel() {
               ? 'নেটওয়ার্ক ত্রুটি হয়েছে। আবার চেষ্টা করুন।'
               : 'Network error. Please retry.'
           );
+          setErrorCode(null);
           setLastFailedPrompt(trimmed);
         }
       } finally {
@@ -573,16 +578,34 @@ export function SaaSAssistantPanel() {
                   <AlertCircle size={15} className="shrink-0 mt-0.5 text-rose-600" />
                   <span>{errorText}</span>
                 </div>
-                {lastFailedPrompt && (
-                  <button
-                    type="button"
-                    disabled={sending}
-                    onClick={() => void sendMessage(lastFailedPrompt)}
-                    className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-rose-700 font-semibold hover:bg-rose-100/60"
-                  >
-                    {language === 'bn' ? 'আবার চেষ্টা করুন' : 'Retry'}
-                  </button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {lastFailedPrompt && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => void sendMessage(lastFailedPrompt)}
+                      className="px-2.5 py-1 rounded-lg bg-white border border-rose-200 text-rose-700 font-semibold hover:bg-rose-100/60"
+                    >
+                      {language === 'bn' ? 'আবার চেষ্টা করুন' : 'Retry'}
+                    </button>
+                  )}
+                  {user &&
+                    isPrimaryAdminEmail(user.email) &&
+                    (errorCode === 'GROQ_AUTH_ERROR' ||
+                      errorCode === 'GROQ_KEY_MISSING' ||
+                      errorCode === 'OPENAI_AUTH_ERROR' ||
+                      errorCode === 'OPENAI_KEY_MISSING' ||
+                      errorCode === 'GEMINI_AUTH_ERROR' ||
+                      errorCode === 'GEMINI_KEY_MISSING') && (
+                      <AppLink
+                        to="/super-admin/settings"
+                        onClick={() => setMobileOpen(false)}
+                        className="px-2.5 py-1 rounded-lg bg-[#D9571A] text-white font-semibold hover:bg-[#B8420E]"
+                      >
+                        {language === 'bn' ? 'API ভল্ট ঠিক করুন →' : 'Fix API Vault →'}
+                      </AppLink>
+                    )}
+                </div>
               </div>
             )}
 

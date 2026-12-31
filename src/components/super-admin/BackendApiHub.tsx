@@ -1006,7 +1006,7 @@ export function BackendApiHub({ user, bn, showToast, onStatusSynced }: BackendAp
               >
                 <option value="none">{bn ? 'কোনো ফলব্যাক নেই' : 'None'}</option>
                 {aiSettings.activeProvider !== 'groq' && (
-                  <option value="groq">Groq (Llama 3.3 / Ultra-Fast)</option>
+                  <option value="groq">Groq (GPT-OSS 120B / Ultra-Fast)</option>
                 )}
                 {aiSettings.activeProvider !== 'openai' && (
                   <option value="openai">OpenAI (Responses API)</option>

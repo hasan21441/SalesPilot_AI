@@ -8,7 +8,10 @@ import {
   type ServerFirestoreContext,
 } from './firestoreAdmin.ts';
 
-import { isPlatformCredentialConfigured } from './platformSecretsVault.ts';
+import {
+  getPlatformCredentialDiagnostics,
+  isPlatformCredentialConfigured,
+} from './platformSecretsVault.ts';
 import { getConfiguredAIProviderEnv, safeWriteFileSimple } from './envConfig.ts';
 
 /**
@@ -292,6 +295,9 @@ export async function saveAIProviderSettings(
 }
 
 export function getSafeAIProviderStatus(settings: AIProviderSettings) {
+  const groqDiag = getPlatformCredentialDiagnostics('GROQ_API_KEY');
+  const openaiDiag = getPlatformCredentialDiagnostics('OPENAI_API_KEY');
+  const geminiDiag = getPlatformCredentialDiagnostics('GEMINI_API_KEY');
   return {
     activeProvider: settings.activeProvider,
     fallbackEnabled: settings.fallbackEnabled,
@@ -303,9 +309,13 @@ export function getSafeAIProviderStatus(settings: AIProviderSettings) {
     temperature: settings.temperature,
     timeoutMs: settings.timeoutMs,
     maxRetries: settings.maxRetries,
-    openaiKeyConfigured: isPlatformCredentialConfigured('OPENAI_API_KEY'),
-    groqKeyConfigured: isPlatformCredentialConfigured('GROQ_API_KEY'),
-    geminiKeyConfigured: isPlatformCredentialConfigured('GEMINI_API_KEY'),
+    openaiKeyConfigured: openaiDiag.configured,
+    groqKeyConfigured: groqDiag.configured,
+    geminiKeyConfigured: geminiDiag.configured,
+    groqKeySource: groqDiag.source,
+    groqKeyFormatValid: groqDiag.formatValid,
+    openaiKeySource: openaiDiag.source,
+    geminiKeySource: geminiDiag.source,
     updatedAt: settings.updatedAt,
     updatedBy: settings.updatedBy,
   };
