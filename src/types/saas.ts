@@ -12,6 +12,7 @@ export type RoutePath =
   | '/dashboard/knowledge-base'
   | '/dashboard/conversations'
   | '/dashboard/orders'
+  | '/dashboard/leads'
   | '/dashboard/billing'
   | '/dashboard/analytics'
   | '/dashboard/comment-automation'

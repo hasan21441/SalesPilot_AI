@@ -22,6 +22,7 @@ import {
   ShoppingBag,
   Sparkles,
   Truck,
+  Users,
   X,
 } from 'lucide-react';
 import { BrandMark } from './BrandMark';
@@ -98,6 +99,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
       badge: unreadTotal > 0 ? unreadTotal : undefined,
     },
     { path: '/dashboard/orders', labelBn: 'অর্ডার', labelEn: 'Orders', icon: ShoppingBag },
+    { path: '/dashboard/leads', labelBn: 'লিডস ও CRM', labelEn: 'Leads & CRM', icon: Users },
     {
       path: '/dashboard/products',
       labelBn: 'প্রোডাক্ট ও নলেজ',

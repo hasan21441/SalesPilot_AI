@@ -1427,6 +1427,81 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
   });
 
+  // ---- Autonomous AI Sales Agent Global Control Settings (Super Admin Persistent) ----
+  app.get('/api/super-admin/sales-config', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const { getSalesAgentControlConfig } = await import('./salesControlSettings.ts');
+      const config = await getSalesAgentControlConfig(ctx);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        config,
+        adminSdkConfigured: isAdminFirestoreConfigured(),
+      });
+    } catch {
+      res.status(500).json({ error: 'Sales Agent কন্ট্রোল সেটিংস লোড করা যায়নি।' });
+    }
+  });
+
+  app.put('/api/super-admin/sales-config', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    if (!checkAdminRate(`sales_config:${auth.uid}`, 20, 60_000)) {
+      res.status(429).json({ error: 'অল্প সময়ে অনেক বেশি পরিবর্তন অনুরোধ করা হয়েছে।' });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const { getSalesAgentControlConfig, saveSalesAgentControlConfig } = await import(
+        './salesControlSettings.ts'
+      );
+      const previous = await getSalesAgentControlConfig(ctx);
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const { config, storage } = await saveSalesAgentControlConfig(body, auth.email, ctx);
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'sales_agent_config_updated',
+          targetType: 'setting',
+          targetId: 'salesAgentConfig',
+          previousValue: {
+            salesAgentEnabled: previous.salesAgentEnabled,
+            agentName: previous.agentName,
+            personalityStyle: previous.personalityStyle,
+            followUpEnabled: previous.followUpSettings.enabled,
+            requireConsent: previous.leadQualificationRules.requireConsent,
+          },
+          newValue: {
+            salesAgentEnabled: config.salesAgentEnabled,
+            agentName: config.agentName,
+            personalityStyle: config.personalityStyle,
+            followUpEnabled: config.followUpSettings.enabled,
+            requireConsent: config.leadQualificationRules.requireConsent,
+          },
+          reason: safeStr(body.reason, 300) || 'Super Admin updated AI Sales Agent control config',
+          metadata: { storage },
+        },
+        ctx
+      );
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, config, storage });
+    } catch {
+      res.status(500).json({ error: 'Sales Agent কন্ট্রোল সেটিংস সংরক্ষণ করা যায়নি।' });
+    }
+  });
+
   // ---- AI Token Usage Analytics (strictly separate from internal SaaS credits) ----
   app.get('/api/super-admin/ai-usage', async (req: Request, res: Response) => {
     const auth = await verifySuperAdminRequest(req);

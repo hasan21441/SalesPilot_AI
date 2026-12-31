@@ -433,7 +433,7 @@ service cloud.firestore {
     match /systemConfig/{configId} {
       allow get: if isValidId(configId) && (
         (isSignedIn() && configId == 'creditPackages')
-        || (isAdmin() && (configId == 'platformSettings' || configId == 'pageAIOverrides' || configId == 'aiProviderSettings' || configId == 'creditPricing'))
+        || (isAdmin() && (configId == 'platformSettings' || configId == 'pageAIOverrides' || configId == 'aiProviderSettings' || configId == 'creditPricing' || configId == 'salesAgentConfig'))
       );
       allow list: if false;
       allow write: if false;
@@ -989,7 +989,114 @@ service cloud.firestore {
       }
 
       match /supportRequests/{ticketId} {
-        allow get: if isValidId(tenantId) && isValidId(ticketId) && (
+        allow get: if isValidId(ticketId) && isValidId(tenantId) && (
+          (isSignedIn() && request.auth.uid == tenantId && (resource == null || existing().ownerId == request.auth.uid))
+          || isAdmin()
+        );
+        allow list: if (isSignedIn() && request.auth.uid == tenantId && resource.data.ownerId == request.auth.uid) || isAdmin();
+        allow write: if false;
+      }
+
+      // ---- Autonomous AI Sales Agent: CRM Leads, Follow-Ups & Real Analytics Events ----
+      match /leads/{leadId} {
+        allow get: if isValidId(tenantId) && isValidId(leadId) && (
+          (isSignedIn() && request.auth.uid == tenantId && (resource == null || existing().ownerId == request.auth.uid))
+          || isAdmin()
+        );
+        allow list: if (isSignedIn() && request.auth.uid == tenantId && resource.data.ownerId == request.auth.uid) || isAdmin();
+
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId)
+          && isValidId(leadId)
+          && incoming().leadId == leadId
+          && incoming().tenantId == tenantId
+          && incoming().ownerId == request.auth.uid
+          && incoming().customerName is string && incoming().customerName.size() >= 1 && incoming().customerName.size() <= 160
+          && incoming().source in ['messenger', 'whatsapp', 'instagram', 'web_chat', 'manual']
+          && incoming().status in ['New', 'Contacted', 'Interested', 'Qualified', 'Converted', 'Lost']
+          && incoming().consentGiven is bool && incoming().consentGiven == true
+          && incoming().intentScore is int && incoming().intentScore >= 0 && incoming().intentScore <= 100
+          && incoming().priority in ['low', 'medium', 'high']
+          && incoming().optedOut is bool
+          && incoming().followUpStatus in ['none', 'scheduled', 'sent', 'completed', 'opted_out']
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (!('phone' in incoming()) || (incoming().phone is string && incoming().phone.size() <= 40))
+          && (!('email' in incoming()) || (incoming().email is string && incoming().email.size() <= 180))
+          && (!('budget' in incoming()) || incoming().budget == null || (incoming().budget is number && incoming().budget >= 0 && incoming().budget <= 100000000))
+          && (!('requirements' in incoming()) || (incoming().requirements is string && incoming().requirements.size() <= 1200))
+          && (!('conversationSummary' in incoming()) || (incoming().conversationSummary is string && incoming().conversationSummary.size() <= 1500))
+          && (!('notes' in incoming()) || (incoming().notes is string && incoming().notes.size() <= 1200))
+          && (!('interestedProducts' in incoming()) || (incoming().interestedProducts is list && incoming().interestedProducts.size() <= 20))
+          && (!('objectionTags' in incoming()) || (incoming().objectionTags is list && incoming().objectionTags.size() <= 20))
+          && incoming().keys().hasAll(['leadId', 'tenantId', 'ownerId', 'customerName', 'source', 'status', 'consentGiven', 'intentScore', 'priority', 'optedOut', 'followUpStatus', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['leadId', 'tenantId', 'ownerId', 'customerName', 'phone', 'email', 'interestedProducts', 'budget', 'requirements', 'source', 'conversationId', 'conversationSummary', 'status', 'consentGiven', 'consentAt', 'intentScore', 'priority', 'objectionTags', 'optedOut', 'optedOutAt', 'followUpStatus', 'nextFollowUpAt', 'notes', 'createdAt', 'updatedAt'])
+          && isTenantOwner(tenantId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId)
+          && isValidId(leadId)
+          && existing().ownerId == request.auth.uid
+          && incoming().leadId == existing().leadId
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().status in ['New', 'Contacted', 'Interested', 'Qualified', 'Converted', 'Lost']
+          && incoming().priority in ['low', 'medium', 'high']
+          && incoming().followUpStatus in ['none', 'scheduled', 'sent', 'completed', 'opted_out']
+          && incoming().optedOut is bool
+          && incoming().intentScore is int && incoming().intentScore >= 0 && incoming().intentScore <= 100
+          && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'phone', 'email', 'interestedProducts', 'budget', 'requirements', 'conversationSummary', 'status', 'intentScore', 'priority', 'objectionTags', 'optedOut', 'optedOutAt', 'followUpStatus', 'nextFollowUpAt', 'notes', 'updatedAt'])
+          && isTenantOwner(tenantId);
+
+        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(leadId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+      }
+
+      match /followUps/{followUpId} {
+        allow get: if isValidId(tenantId) && isValidId(followUpId) && (
+          (isSignedIn() && request.auth.uid == tenantId && (resource == null || existing().ownerId == request.auth.uid))
+          || isAdmin()
+        );
+        allow list: if (isSignedIn() && request.auth.uid == tenantId && resource.data.ownerId == request.auth.uid) || isAdmin();
+
+        allow create: if isVerifiedUser()
+          && isValidId(tenantId)
+          && isValidId(followUpId)
+          && incoming().followUpId == followUpId
+          && incoming().tenantId == tenantId
+          && incoming().ownerId == request.auth.uid
+          && incoming().leadId is string && isValidId(incoming().leadId)
+          && incoming().customerName is string && incoming().customerName.size() >= 1 && incoming().customerName.size() <= 160
+          && incoming().channel in ['messenger', 'whatsapp', 'instagram', 'email', 'manual']
+          && incoming().status in ['scheduled', 'sent', 'cancelled', 'skipped_opted_out', 'failed']
+          && incoming().attemptNumber is int && incoming().attemptNumber >= 1 && incoming().attemptNumber <= 10
+          && incoming().messageTemplate is string && incoming().messageTemplate.size() <= 1000
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && incoming().keys().hasAll(['followUpId', 'tenantId', 'ownerId', 'leadId', 'customerName', 'channel', 'scheduledAt', 'status', 'attemptNumber', 'messageTemplate', 'createdAt', 'updatedAt'])
+          && incoming().keys().hasOnly(['followUpId', 'tenantId', 'ownerId', 'leadId', 'conversationId', 'customerName', 'channel', 'scheduledAt', 'status', 'attemptNumber', 'messageTemplate', 'optOutReason', 'createdAt', 'updatedAt'])
+          && isTenantOwner(tenantId);
+
+        allow update: if isVerifiedUser()
+          && isValidId(tenantId)
+          && isValidId(followUpId)
+          && existing().ownerId == request.auth.uid
+          && incoming().followUpId == existing().followUpId
+          && incoming().tenantId == existing().tenantId
+          && incoming().ownerId == existing().ownerId
+          && incoming().leadId == existing().leadId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().status in ['scheduled', 'sent', 'cancelled', 'skipped_opted_out', 'failed']
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'scheduledAt', 'messageTemplate', 'optOutReason', 'updatedAt'])
+          && isTenantOwner(tenantId);
+
+        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(followUpId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+      }
+
+      match /salesEvents/{eventId} {
+        allow get: if isValidId(tenantId) && isValidId(eventId) && (
           (isSignedIn() && request.auth.uid == tenantId && (resource == null || existing().ownerId == request.auth.uid))
           || isAdmin()
         );

@@ -379,6 +379,21 @@ export async function fsPatchDoc(
   }
 }
 
+export async function fsDeleteDoc(
+  ctx: ServerFirestoreContext,
+  docPath: string
+): Promise<void> {
+  const resp = await fetch(docUrl(ctx, docPath), {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${ctx.bearerToken}` },
+  });
+  if (resp.status === 404) return;
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    throw new Error(`Firestore DELETE ${docPath} failed (${resp.status}): ${errText.slice(0, 240)}`);
+  }
+}
+
 export async function fsCreateDocIfAbsent(
   ctx: ServerFirestoreContext,
   docPath: string,

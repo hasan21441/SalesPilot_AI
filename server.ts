@@ -119,6 +119,7 @@ import {
   verifyUddoktaPayWebhookHeader,
 } from './server/paymentGateways.ts';
 import { registerSuperAdminRoutes } from './server/superAdminRoutes.ts';
+import { registerSalesCrmRoutes } from './server/salesCrmRoutes.ts';
 import { getAllowedSuperAdminEmails, verifySuperAdminRequest } from './server/superAdminAuth.ts';
 import { getPlatformSystemSettings } from './server/systemSettings.ts';
 import { hydratePlatformSecretsFromFirestore } from './server/platformSecretsVault.ts';
@@ -3274,6 +3275,9 @@ export async function createApp() {
 
   // ---- Phase 8: Super Admin & Public System Status Routes ----
   registerSuperAdminRoutes(app);
+
+  // ---- Autonomous AI Sales Agent: Lead CRM, Follow-Ups & Real Sales Analytics ----
+  registerSalesCrmRoutes(app);
 
   // Express JSON error boundary for API routes so unhandled errors never emit opaque HTML/empty bodies
   app.use('/api', (err: unknown, _req: Request, res: Response, _next: express.NextFunction) => {

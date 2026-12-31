@@ -628,6 +628,100 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ticketId", "tenantId", "ownerId", "businessName", "type", "subject", "details", "urgency", "status", "createdAt", "updatedAt"]
+    },
+    "Lead": {
+      "title": "Lead",
+      "description": "Consent-gated CRM sales lead captured by the AI Sales Agent or tenant owner.",
+      "type": "object",
+      "properties": {
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 180 },
+        "interestedProducts": { "type": "array", "items": { "type": "string" } },
+        "budget": { "type": ["number", "null"] },
+        "requirements": { "type": "string", "maxLength": 1200 },
+        "source": { "type": "string", "enum": ["messenger", "whatsapp", "instagram", "web_chat", "manual"] },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "conversationSummary": { "type": "string", "maxLength": 1500 },
+        "status": { "type": "string", "enum": ["New", "Contacted", "Interested", "Qualified", "Converted", "Lost"] },
+        "consentGiven": { "type": "boolean" },
+        "consentAt": { "type": "string", "format": "date-time" },
+        "intentScore": { "type": "integer", "minimum": 0, "maximum": 100 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "objectionTags": { "type": "array", "items": { "type": "string" } },
+        "optedOut": { "type": "boolean" },
+        "optedOutAt": { "type": "string", "format": "date-time" },
+        "followUpStatus": { "type": "string", "enum": ["none", "scheduled", "sent", "completed", "opted_out"] },
+        "nextFollowUpAt": { "type": ["string", "null"] },
+        "notes": { "type": "string", "maxLength": 1200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["leadId", "tenantId", "ownerId", "customerName", "source", "status", "consentGiven", "intentScore", "priority", "optedOut", "followUpStatus", "createdAt", "updatedAt"]
+    },
+    "FollowUp": {
+      "title": "FollowUp",
+      "description": "Consent-respecting follow-up reminder scheduled for an interested lead.",
+      "type": "object",
+      "properties": {
+        "followUpId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "leadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "channel": { "type": "string", "enum": ["messenger", "whatsapp", "instagram", "email", "manual"] },
+        "scheduledAt": { "type": "string", "format": "date-time" },
+        "status": { "type": "string", "enum": ["scheduled", "sent", "cancelled", "skipped_opted_out", "failed"] },
+        "attemptNumber": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "messageTemplate": { "type": "string", "maxLength": 1000 },
+        "optOutReason": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["followUpId", "tenantId", "ownerId", "leadId", "customerName", "channel", "scheduledAt", "status", "attemptNumber", "messageTemplate", "createdAt", "updatedAt"]
+    },
+    "SalesEvent": {
+      "title": "SalesEvent",
+      "description": "Real DB sales analytics event (product requests, objections, lead funnel transitions, handoffs, opt-outs).",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["product_request", "objection", "lead_created", "lead_qualified", "lead_converted", "human_handoff", "opt_out", "conversation", "followup_scheduled"] },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 200 },
+        "objectionType": { "type": "string", "maxLength": 80 },
+        "note": { "type": "string", "maxLength": 400 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "leadId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventId", "tenantId", "ownerId", "type", "createdAt"]
+    },
+    "SalesAgentControlConfig": {
+      "title": "SalesAgentControlConfig",
+      "description": "Persistent Super Admin global configuration for the autonomous AI Sales Agent.",
+      "type": "object",
+      "properties": {
+        "salesAgentEnabled": { "type": "boolean" },
+        "agentName": { "type": "string", "maxLength": 80 },
+        "personalityStyle": { "type": "string", "enum": ["consultative", "warm_friendly", "executive_formal", "concise_direct"] },
+        "businessInfo": { "type": "string", "maxLength": 2000 },
+        "knowledgeSources": { "type": "array", "items": { "type": "string" } },
+        "salesInstructions": { "type": "string", "maxLength": 4000 },
+        "supportedLanguages": { "type": "array", "items": { "type": "string" } },
+        "leadQualificationRules": { "type": "object" },
+        "followUpSettings": { "type": "object" },
+        "humanHandoffSettings": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 180 }
+      },
+      "required": ["salesAgentEnabled", "agentName", "personalityStyle", "supportedLanguages", "leadQualificationRules", "followUpSettings", "humanHandoffSettings"]
     }
   },
   "firestore": {
@@ -800,6 +894,22 @@
     "/tenants/{tenantId}/supportRequests/{ticketId}": {
       "schema": { "$ref": "#/entities/SupportRequestTicket" },
       "description": "Tenant-scoped view of submitted human support and plan upgrade tickets (owner/admin read-only, server write-only)."
+    },
+    "/tenants/{tenantId}/leads/{leadId}": {
+      "schema": { "$ref": "#/entities/Lead" },
+      "description": "Consent-gated tenant CRM leads (owner/admin read, owner update/delete, server/owner create)."
+    },
+    "/tenants/{tenantId}/followUps/{followUpId}": {
+      "schema": { "$ref": "#/entities/FollowUp" },
+      "description": "Tenant follow-up reminders with opt-out protection (owner/admin read, owner status update/delete)."
+    },
+    "/tenants/{tenantId}/salesEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/SalesEvent" },
+      "description": "Real DB sales analytics events per tenant (owner/admin read-only, server write-only)."
+    },
+    "/systemConfig/salesAgentConfig": {
+      "schema": { "$ref": "#/entities/SalesAgentControlConfig" },
+      "description": "Super Admin persistent global AI Sales Agent control settings (Super Admin read-only, server write-only)."
     }
   }
 }

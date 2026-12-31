@@ -10,6 +10,7 @@ import {
 import { useApp } from '../../context/AppContext';
 import { BackendApiHub } from '../../components/super-admin/BackendApiHub';
 import { DeploymentDropPackages } from '../../components/super-admin/DeploymentDropPackages';
+import { SalesAgentControlCard } from '../../components/super-admin/SalesAgentControlCard';
 import {
   fetchSuperAdminAIUsage,
   fetchSuperAdminRoster,
@@ -728,6 +729,8 @@ export function SuperAdminSettingsPage() {
           </div>
         </section>
       )}
+
+      {user && <SalesAgentControlCard user={user} bn={bn} showToast={showToast} />}
 
       {user && <DeploymentDropPackages user={user} bn={bn} showToast={showToast} />}
     </div>

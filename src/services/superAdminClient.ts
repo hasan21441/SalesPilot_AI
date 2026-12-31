@@ -951,3 +951,53 @@ export function testSuperAdminApiCredential(
     body: { target },
   });
 }
+
+export interface SalesAgentControlConfig {
+  salesAgentEnabled: boolean;
+  agentName: string;
+  personalityStyle: 'consultative' | 'warm_friendly' | 'executive_formal' | 'concise_direct';
+  businessInfo: string;
+  knowledgeSources: string[];
+  salesInstructions: string;
+  supportedLanguages: Array<'bn' | 'en' | 'banglish'>;
+  leadQualificationRules: {
+    requireConsent: boolean;
+    highIntentKeywords: string[];
+    minBudgetForHighIntent: number;
+    autoQualifyWithPhoneAndProduct: boolean;
+  };
+  followUpSettings: {
+    enabled: boolean;
+    delayMinutes: number;
+    maxAttempts: number;
+    cooldownHours: number;
+    defaultMessageBn: string;
+    defaultMessageEn: string;
+  };
+  humanHandoffSettings: {
+    enabled: boolean;
+    pauseMinutes: number;
+    escalationKeywords: string[];
+    autoEscalateOnDispute: boolean;
+  };
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export function fetchSuperAdminSalesConfig(user: User): Promise<{
+  ok: true;
+  config: SalesAgentControlConfig;
+  adminSdkConfigured: boolean;
+}> {
+  return requestJson(user, '/api/super-admin/sales-config');
+}
+
+export function saveSuperAdminSalesConfig(
+  user: User,
+  config: Partial<SalesAgentControlConfig> & { reason?: string }
+): Promise<{ ok: true; config: SalesAgentControlConfig; storage: string }> {
+  return requestJson(user, '/api/super-admin/sales-config', {
+    method: 'PUT',
+    body: config,
+  });
+}

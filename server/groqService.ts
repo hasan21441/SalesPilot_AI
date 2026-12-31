@@ -23,12 +23,30 @@ import {
   CHECK_PRODUCT_STOCK_TOOL_DESCRIPTION,
   CHECK_PRODUCT_STOCK_TOOL_NAME,
   CHECK_PRODUCT_STOCK_TOOL_PARAMETERS,
+  COMPARE_PRODUCTS_TOOL_DESCRIPTION,
+  COMPARE_PRODUCTS_TOOL_NAME,
+  COMPARE_PRODUCTS_TOOL_PARAMETERS,
   CREATE_ORDER_TOOL_DESCRIPTION,
   CREATE_ORDER_TOOL_NAME,
   CREATE_ORDER_TOOL_PARAMETERS,
   GET_PRODUCT_DETAILS_TOOL_DESCRIPTION,
   GET_PRODUCT_DETAILS_TOOL_NAME,
   GET_PRODUCT_DETAILS_TOOL_PARAMETERS,
+  OPT_OUT_CUSTOMER_TOOL_DESCRIPTION,
+  OPT_OUT_CUSTOMER_TOOL_NAME,
+  OPT_OUT_CUSTOMER_TOOL_PARAMETERS,
+  RECOMMEND_PRODUCTS_BY_BUDGET_TOOL_DESCRIPTION,
+  RECOMMEND_PRODUCTS_BY_BUDGET_TOOL_NAME,
+  RECOMMEND_PRODUCTS_BY_BUDGET_TOOL_PARAMETERS,
+  RECORD_OBJECTION_TOOL_DESCRIPTION,
+  RECORD_OBJECTION_TOOL_NAME,
+  RECORD_OBJECTION_TOOL_PARAMETERS,
+  SAVE_LEAD_TOOL_DESCRIPTION,
+  SAVE_LEAD_TOOL_NAME,
+  SAVE_LEAD_TOOL_PARAMETERS,
+  SCHEDULE_FOLLOWUP_TOOL_DESCRIPTION,
+  SCHEDULE_FOLLOWUP_TOOL_NAME,
+  SCHEDULE_FOLLOWUP_TOOL_PARAMETERS,
   SEARCH_PRODUCTS_TOOL_DESCRIPTION,
   SEARCH_PRODUCTS_TOOL_NAME,
   SEARCH_PRODUCTS_TOOL_PARAMETERS,
@@ -39,6 +57,7 @@ import {
   buildConversationHistoryMessages,
   buildSalesAgentSystemInstruction,
   sanitizeCustomerUntrustedText,
+  type SalesAgentChannel,
 } from './salesPrompt.ts';
 import {
   isDeprecatedGroqModel,
@@ -46,6 +65,21 @@ import {
   type AIProviderSettings,
 } from './aiProviderConfig.ts';
 import { getPlatformCredential } from './platformSecretsVault.ts';
+import {
+  getSalesAgentControlConfig,
+  type SalesAgentControlConfig,
+} from './salesControlSettings.ts';
+import {
+  compareTenantProducts,
+  createOrUpdateLead,
+  optOutCustomer,
+  recommendTenantProductsByBudget,
+  recordSalesEvent,
+  scheduleFollowUpReminder,
+  type FollowUpChannel,
+  type LeadSource,
+  type LeadStatus,
+} from './salesCrmService.ts';
 import type { AITokenUsage } from './openaiService.ts';
 
 /**
@@ -625,13 +659,34 @@ export async function generateGroqMessengerReply(params: {
   conversationId: string;
   history: ServerConversationMessage[];
   latestCustomerText: string;
+  channel?: SalesAgentChannel;
   settings?: Partial<AIProviderSettings>;
+  salesControlConfigOverride?: SalesAgentControlConfig;
   chatCompletionsCreateOverride?: GroqChatCreateFn;
 }): Promise<GroqMessengerReplyResult> {
   const startMs = Date.now();
   const model = getConfiguredGroqModel(params.settings);
   const usage: AITokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
   let lastRequestId = '';
+
+  const salesControl =
+    params.salesControlConfigOverride || (await getSalesAgentControlConfig(params.firestoreCtx));
+
+  if (!salesControl.salesAgentEnabled) {
+    return {
+      ok: false,
+      provider: 'groq',
+      replyText: '',
+      orderResult: null,
+      humanTransfer: null,
+      errorCode: 'SALES_AGENT_DISABLED',
+      errorMessage: 'AI Sales Agent is currently disabled by Super Admin controls.',
+      model,
+      requestId: '',
+      usage,
+      latencyMs: Date.now() - startMs,
+    };
+  }
 
   // Ensure reasoning models have sufficient output budget for both reasoning + tool calls / Bengali reply
   const maxTokens = resolveGroqMaxTokens(model, params.settings?.maxOutputTokens, 1024);
@@ -669,7 +724,9 @@ export async function generateGroqMessengerReply(params: {
 
   const instructions = buildSalesAgentSystemInstruction(
     params.tenantContext,
-    params.history.length > 0
+    params.history.length > 0,
+    params.channel || 'messenger',
+    salesControl
   );
   const historyMsgs = buildConversationHistoryMessages(
     params.history,
@@ -730,13 +787,67 @@ export async function generateGroqMessengerReply(params: {
         parameters: TRANSFER_TO_HUMAN_TOOL_PARAMETERS,
       },
     },
+    {
+      type: 'function',
+      function: {
+        name: COMPARE_PRODUCTS_TOOL_NAME,
+        description: COMPARE_PRODUCTS_TOOL_DESCRIPTION,
+        parameters: COMPARE_PRODUCTS_TOOL_PARAMETERS,
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: RECOMMEND_PRODUCTS_BY_BUDGET_TOOL_NAME,
+        description: RECOMMEND_PRODUCTS_BY_BUDGET_TOOL_DESCRIPTION,
+        parameters: RECOMMEND_PRODUCTS_BY_BUDGET_TOOL_PARAMETERS,
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: SAVE_LEAD_TOOL_NAME,
+        description: SAVE_LEAD_TOOL_DESCRIPTION,
+        parameters: SAVE_LEAD_TOOL_PARAMETERS,
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: SCHEDULE_FOLLOWUP_TOOL_NAME,
+        description: SCHEDULE_FOLLOWUP_TOOL_DESCRIPTION,
+        parameters: SCHEDULE_FOLLOWUP_TOOL_PARAMETERS,
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: RECORD_OBJECTION_TOOL_NAME,
+        description: RECORD_OBJECTION_TOOL_DESCRIPTION,
+        parameters: RECORD_OBJECTION_TOOL_PARAMETERS,
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: OPT_OUT_CUSTOMER_TOOL_NAME,
+        description: OPT_OUT_CUSTOMER_TOOL_DESCRIPTION,
+        parameters: OPT_OUT_CUSTOMER_TOOL_PARAMETERS,
+      },
+    },
   ];
 
   let capturedOrderResult: ExecuteCreateOrderResult | null = null;
   let capturedTransfer: { transferred: boolean; reason: string; pauseMinutes: number } | null = null;
 
   try {
-    for (let round = 0; round < 5; round++) {
+    await recordSalesEvent(
+      params.tenantContext.tenantId,
+      { type: 'conversation', conversationId: params.conversationId },
+      params.firestoreCtx
+    ).catch(() => {});
+
+    for (let round = 0; round < 6; round++) {
       const reqBody: Record<string, unknown> = {
         model,
         messages,
@@ -819,10 +930,120 @@ export async function generateGroqMessengerReply(params: {
             limit: typeof rawArgs?.limit === 'number' ? rawArgs.limit : undefined,
           }) as unknown as Record<string, unknown>;
         } else if (fnName === GET_PRODUCT_DETAILS_TOOL_NAME) {
-          toolOutput = getTenantProductDetails(
+          const detailResult = getTenantProductDetails(
             params.tenantContext.products,
             typeof rawArgs?.productId === 'string' ? rawArgs.productId : ''
-          ) as unknown as Record<string, unknown>;
+          );
+          if ((detailResult as { found?: boolean }).found) {
+            const pObj = (detailResult as { product?: { productId?: string; productName?: string } }).product;
+            if (pObj?.productName) {
+              await recordSalesEvent(
+                params.tenantContext.tenantId,
+                {
+                  type: 'product_request',
+                  productId: pObj.productId || '',
+                  productName: pObj.productName,
+                  conversationId: params.conversationId,
+                },
+                params.firestoreCtx
+              ).catch(() => {});
+            }
+          }
+          toolOutput = detailResult as unknown as Record<string, unknown>;
+        } else if (fnName === COMPARE_PRODUCTS_TOOL_NAME) {
+          const queries = Array.isArray(rawArgs?.queries)
+            ? rawArgs.queries.filter((q): q is string => typeof q === 'string')
+            : [];
+          const cmp = compareTenantProducts(params.tenantContext.products, queries);
+          for (const p of cmp.products) {
+            await recordSalesEvent(
+              params.tenantContext.tenantId,
+              {
+                type: 'product_request',
+                productId: p.productId,
+                productName: p.productName,
+                conversationId: params.conversationId,
+              },
+              params.firestoreCtx
+            ).catch(() => {});
+          }
+          toolOutput = cmp as unknown as Record<string, unknown>;
+        } else if (fnName === RECOMMEND_PRODUCTS_BY_BUDGET_TOOL_NAME) {
+          toolOutput = recommendTenantProductsByBudget(params.tenantContext.products, {
+            maxBudget: Number(rawArgs?.maxBudget) || 0,
+            minBudget: typeof rawArgs?.minBudget === 'number' ? rawArgs.minBudget : undefined,
+            category: typeof rawArgs?.category === 'string' ? rawArgs.category : undefined,
+            keyword: typeof rawArgs?.keyword === 'string' ? rawArgs.keyword : undefined,
+            limit: typeof rawArgs?.limit === 'number' ? rawArgs.limit : undefined,
+          }) as unknown as Record<string, unknown>;
+        } else if (fnName === SAVE_LEAD_TOOL_NAME) {
+          const leadRes = await createOrUpdateLead(
+            params.tenantContext.tenantId,
+            {
+              consentGiven: rawArgs?.consentGiven === true,
+              customerName: typeof rawArgs?.customerName === 'string' ? rawArgs.customerName : '',
+              phone: typeof rawArgs?.phone === 'string' ? rawArgs.phone : '',
+              email: typeof rawArgs?.email === 'string' ? rawArgs.email : '',
+              interestedProducts: Array.isArray(rawArgs?.interestedProducts)
+                ? rawArgs.interestedProducts.filter((x): x is string => typeof x === 'string')
+                : [],
+              budget: typeof rawArgs?.budget === 'number' ? rawArgs.budget : null,
+              requirements: typeof rawArgs?.requirements === 'string' ? rawArgs.requirements : '',
+              conversationSummary:
+                typeof rawArgs?.conversationSummary === 'string' ? rawArgs.conversationSummary : '',
+              status: typeof rawArgs?.status === 'string' ? (rawArgs.status as LeadStatus) : undefined,
+              objectionTags: Array.isArray(rawArgs?.objectionTags)
+                ? rawArgs.objectionTags.filter((x): x is string => typeof x === 'string')
+                : [],
+              source: (params.channel || 'messenger') as LeadSource,
+              conversationId: params.conversationId,
+            },
+            { ctx: params.firestoreCtx }
+          );
+          toolOutput = leadRes as unknown as Record<string, unknown>;
+        } else if (fnName === SCHEDULE_FOLLOWUP_TOOL_NAME) {
+          const fuRes = await scheduleFollowUpReminder(
+            params.tenantContext.tenantId,
+            {
+              leadId: typeof rawArgs?.leadId === 'string' ? rawArgs.leadId : '',
+              conversationId: params.conversationId,
+              channel: typeof rawArgs?.channel === 'string' ? (rawArgs.channel as FollowUpChannel) : undefined,
+              delayMinutes: typeof rawArgs?.delayMinutes === 'number' ? rawArgs.delayMinutes : undefined,
+              messageTemplate:
+                typeof rawArgs?.messageTemplate === 'string' ? rawArgs.messageTemplate : undefined,
+              language:
+                rawArgs?.language === 'en' || rawArgs?.language === 'banglish' || rawArgs?.language === 'bn'
+                  ? rawArgs.language
+                  : 'bn',
+            },
+            params.firestoreCtx
+          );
+          toolOutput = fuRes as unknown as Record<string, unknown>;
+        } else if (fnName === RECORD_OBJECTION_TOOL_NAME) {
+          const objType =
+            typeof rawArgs?.objectionType === 'string' ? rawArgs.objectionType : 'other';
+          const ev = await recordSalesEvent(
+            params.tenantContext.tenantId,
+            {
+              type: 'objection',
+              objectionType: objType,
+              note: typeof rawArgs?.note === 'string' ? rawArgs.note : '',
+              productName: typeof rawArgs?.productName === 'string' ? rawArgs.productName : '',
+              conversationId: params.conversationId,
+            },
+            params.firestoreCtx
+          );
+          toolOutput = { ok: true, recorded: true, eventId: ev.eventId, objectionType: ev.objectionType };
+        } else if (fnName === OPT_OUT_CUSTOMER_TOOL_NAME) {
+          const optRes = await optOutCustomer(
+            params.tenantContext.tenantId,
+            {
+              conversationId: params.conversationId,
+              reason: typeof rawArgs?.reason === 'string' ? rawArgs.reason : 'customer_requested_opt_out',
+            },
+            params.firestoreCtx
+          );
+          toolOutput = optRes as unknown as Record<string, unknown>;
         } else if (fnName === CHECK_PRODUCT_STOCK_TOOL_NAME) {
           toolOutput = checkTenantProductStock(params.tenantContext.products, {
             productId: typeof rawArgs?.productId === 'string' ? rawArgs.productId : '',
@@ -873,7 +1094,8 @@ export async function generateGroqMessengerReply(params: {
             typeof rawArgs?.reason === 'string' && rawArgs.reason.trim()
               ? rawArgs.reason.trim().slice(0, 200)
               : 'Customer requested human representative';
-          const pauseMs = 30 * 60 * 1000;
+          const pauseMinutes = salesControl.humanHandoffSettings.pauseMinutes || 30;
+          const pauseMs = pauseMinutes * 60 * 1000;
           const nowIso = new Date().toISOString();
           const takeoverUntilIso = new Date(Date.now() + pauseMs).toISOString();
           const tid = sanitizeDocId(params.tenantContext.tenantId);
@@ -894,14 +1116,20 @@ export async function generateGroqMessengerReply(params: {
             ).catch(() => {});
           }
 
-          capturedTransfer = { transferred: true, reason, pauseMinutes: 30 };
+          await recordSalesEvent(
+            params.tenantContext.tenantId,
+            { type: 'human_handoff', conversationId: params.conversationId, note: reason },
+            params.firestoreCtx
+          ).catch(() => {});
+
+          capturedTransfer = { transferred: true, reason, pauseMinutes };
           toolOutput = {
             ok: true,
             transferred: true,
-            pauseMinutes: 30,
+            pauseMinutes,
             humanTakeoverUntil: takeoverUntilIso,
             reason,
-            message: 'Conversation AI paused for 30 minutes and escalated to human team.',
+            message: `Conversation AI paused for ${pauseMinutes} minutes and escalated to human team.`,
           };
         } else {
           toolOutput = { ok: false, errorCode: 'UNKNOWN_TOOL' };
@@ -922,7 +1150,7 @@ export async function generateGroqMessengerReply(params: {
       orderResult: capturedOrderResult,
       humanTransfer: capturedTransfer,
       errorCode: 'GROQ_MAX_TOOL_ROUNDS',
-      errorMessage: 'Groq tool calling exceeded maximum 5 rounds.',
+      errorMessage: 'Groq tool calling exceeded maximum 6 rounds.',
       model,
       requestId: lastRequestId,
       usage,

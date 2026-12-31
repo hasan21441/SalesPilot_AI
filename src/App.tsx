@@ -15,6 +15,7 @@ import { ProductsView } from './pages/ProductsView';
 import { KnowledgeBaseView } from './pages/KnowledgeBaseView';
 import { ConversationsView } from './pages/ConversationsView';
 import { OrdersView } from './pages/OrdersView';
+import { LeadsView } from './pages/LeadsView';
 import { BillingView } from './pages/BillingView';
 import { AnalyticsView } from './pages/AnalyticsView';
 import { SettingsView } from './pages/SettingsView';
@@ -101,6 +102,9 @@ function AppRouter() {
       break;
     case '/dashboard/orders':
       pageContent = <OrdersView />;
+      break;
+    case '/dashboard/leads':
+      pageContent = <LeadsView />;
       break;
     case '/dashboard/billing':
       pageContent = <BillingView />;

@@ -49,7 +49,8 @@ export type AuditActionType =
   | 'credit_report_exported'
   | 'support_request_updated'
   | 'assistant_settings_updated'
-  | 'sales_agent_toggled';
+  | 'sales_agent_toggled'
+  | 'sales_agent_config_updated';
 
 export interface AuditLogEntry {
   logId: string;
