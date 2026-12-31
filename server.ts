@@ -3226,8 +3226,27 @@ export async function createApp() {
     if (isProd) {
       const distDir = path.resolve(__dirname, 'dist');
       if (fs.existsSync(distDir)) {
-        app.use(express.static(distDir));
+        app.use(
+          express.static(distDir, {
+            setHeaders: (res, filePath) => {
+              const normalized = filePath.replace(/\\/g, '/');
+              if (normalized.endsWith('/sw.js')) {
+                res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+              } else if (normalized.endsWith('/index.html')) {
+                res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+              } else if (normalized.includes('/assets/')) {
+                res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+              } else if (/\.(png|jpg|jpeg|webp|gif|svg|ico|woff|woff2)$/i.test(normalized)) {
+                res.setHeader(
+                  'Cache-Control',
+                  'public, max-age=2592000, stale-while-revalidate=86400'
+                );
+              }
+            },
+          })
+        );
         app.get('*', (_req: Request, res: Response) => {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
           res.sendFile(path.join(distDir, 'index.html'));
         });
       }
