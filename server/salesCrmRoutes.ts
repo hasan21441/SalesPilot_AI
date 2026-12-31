@@ -5,6 +5,7 @@ import {
 } from './firebaseAuth.ts';
 import {
   buildCallerContext,
+  fsListCollection,
   getAdminContext,
   sanitizeDocId,
   type ServerFirestoreContext,
@@ -27,6 +28,7 @@ import {
 } from './salesCrmService.ts';
 import { getInstagramIntegrationReadiness } from './instagramService.ts';
 import { getMetaConfigStatus } from './metaOAuth.ts';
+import { listSafePagesForTenant } from './metaTokenVault.ts';
 import { getPlatformCredential } from './platformSecretsVault.ts';
 
 /**
@@ -364,6 +366,18 @@ export function registerSalesCrmRoutes(app: Express): void {
     try {
       const metaCfg = getMetaConfigStatus();
       const verifyConfigured = Boolean(getPlatformCredential('META_VERIFY_TOKEN'));
+      const vaultConnectedCount = listSafePagesForTenant(auth.tenantId).filter(
+        (p) => p.connectionStatus === 'Connected'
+      ).length;
+      const fsPages = await fsListCollection(
+        auth.ctx,
+        `tenants/${auth.tenantId}/facebookPages`,
+        25
+      ).catch(() => []);
+      const fsConnectedCount = fsPages.filter(
+        (p) => String(p.connectionStatus || '') === 'Connected'
+      ).length;
+      const hasConnectedFacebookPage = vaultConnectedCount > 0 || fsConnectedCount > 0;
       const instagram = getInstagramIntegrationReadiness(0);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -373,7 +387,11 @@ export function registerSalesCrmRoutes(app: Express): void {
           configured: metaCfg.configured,
           webhookVerifyConfigured: verifyConfigured,
           readyForOAuth: metaCfg.readyToConnect,
-          status: metaCfg.readyToConnect ? 'ready_for_oauth' : 'unconfigured',
+          status: hasConnectedFacebookPage
+            ? 'connected'
+            : metaCfg.readyToConnect
+            ? 'ready_for_oauth'
+            : 'unconfigured',
           graphApiVersion: metaCfg.graphApiVersion,
           redirectUri: metaCfg.redirectUri,
           webhookPath: '/api/webhooks/messenger',

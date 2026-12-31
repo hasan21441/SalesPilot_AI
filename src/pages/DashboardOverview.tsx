@@ -137,6 +137,9 @@ export function DashboardOverview() {
 
   useEffect(() => {
     if (!currentUser || !isCloudSynced) return;
+    if (facebookPages.length === 0) {
+      void refreshFacebookPages();
+    }
     let lastSyncAt = Date.now();
     const syncIfStale = () => {
       const now = Date.now();
@@ -153,7 +156,7 @@ export function DashboardOverview() {
       window.removeEventListener('focus', syncIfStale);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [currentUser, isCloudSynced, refreshFacebookPages]);
+  }, [currentUser, isCloudSynced, facebookPages.length, refreshFacebookPages]);
 
   useEffect(() => {
     if (!pageDropdownOpen) return;
