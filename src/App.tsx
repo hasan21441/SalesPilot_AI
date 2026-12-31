@@ -6,6 +6,7 @@ import { AppProvider, useApp } from './context/AppContext';
 import { ProtectedRoute } from './components/auth/ProtectedRoute';
 import { DashboardLayout } from './components/DashboardLayout';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { SaaSAssistantPanel } from './components/SaaSAssistantPanel';
 import { LandingPage } from './pages/LandingPage';
 import { ForgotPasswordPage, LoginPage, RegisterPage } from './pages/AuthPages';
 import { DashboardOverview } from './pages/DashboardOverview';
@@ -139,6 +140,7 @@ export default function App() {
         <AuthProvider>
           <AppProvider>
             <AppRouter />
+            <SaaSAssistantPanel />
           </AppProvider>
         </AuthProvider>
       </ErrorBoundary>

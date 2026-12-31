@@ -31,7 +31,6 @@ import { BrandMark } from './BrandMark';
 import { AppLink } from './AppLink';
 import { useApp } from '../context/AppContext';
 import { LowCreditBanner } from './LowCreditBanner';
-import { SaaSAssistantPanel } from './SaaSAssistantPanel';
 import {
   AnimatedCollapse,
   AnimatedDrawer,
@@ -677,9 +676,6 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
           <PageTransition transitionKey={route}>{children}</PageTransition>
         </main>
       </div>
-
-      {/* Permanent Right-Side SaaS AI Help Assistant */}
-      <SaaSAssistantPanel />
 
       {/* Mobile Fixed Bottom Tab Bar with Animated Active Indicator */}
       <nav

@@ -576,7 +576,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 12, scale: 0.96 }}
             transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-            className="fixed bottom-20 left-1/2 -translate-x-1/2 lg:bottom-6 lg:left-auto lg:right-6 lg:translate-x-0 z-50 px-4 py-2.5 rounded-xl text-sm font-medium shadow-lg border max-w-[92vw] flex items-center gap-2"
+            className="fixed bottom-20 left-1/2 -translate-x-1/2 lg:bottom-24 lg:left-auto lg:right-5 lg:translate-x-0 z-50 px-4 py-2.5 rounded-xl text-sm font-medium shadow-lg border max-w-[92vw] flex items-center gap-2"
             style={{
               backgroundColor:
                 toast.tone === 'warning' ? '#FFFBEB' : toast.tone === 'info' ? '#EFF6FF' : '#111827',
