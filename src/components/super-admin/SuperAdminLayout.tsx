@@ -25,6 +25,7 @@ import type { RoutePath } from '../../types/saas';
 import { isPrimaryAdminEmail, PRIMARY_ADMIN_EMAIL } from '../../services/adminClient';
 import { checkUserIsAdminInFirestore } from '../../services/firestoreSync';
 import { verifySuperAdminMe, type SuperAdminIdentity } from '../../services/superAdminClient';
+import { savePendingReturnPath } from '../../lib/authedFetch';
 import {
   AnimatedDrawer,
   LivePulseDot,
@@ -90,6 +91,9 @@ export function SuperAdminLayout({
     });
   };
 
+  const bnRef = React.useRef(bn);
+  bnRef.current = bn;
+
   useEffect(() => {
     let active = true;
     if (!authReady) return;
@@ -101,7 +105,7 @@ export function SuperAdminLayout({
       return;
     }
 
-    setChecking(true);
+    setChecking((prev) => (identity?.uid === user.uid ? prev : true));
     const verify = async () => {
       try {
         const res = await verifySuperAdminMe(user, true);
@@ -156,13 +160,17 @@ export function SuperAdminLayout({
         setDeniedStatus(typeof status === 'number' && Number.isFinite(status) ? status : null);
         if (!user.emailVerified && isPrimaryAdminEmail(user.email)) {
           setDeniedMessage(
-            bn
+            bnRef.current
               ? 'অ্যাডমিন ইমেইল এখনো যাচাই করা হয়নি। অনুগ্রহ করে Google দিয়ে সাইন-ইন করুন অথবা ইমেইল ভেরিফাই করুন।'
               : 'Admin email is not verified yet. Please sign in with Google or verify your email.'
           );
         } else {
           setDeniedMessage(
-            err instanceof Error ? err.message : bn ? 'আপনার অ্যাডমিন অনুমতি নেই।' : 'Admin access denied.'
+            err instanceof Error
+              ? err.message
+              : bnRef.current
+              ? 'আপনার অ্যাডমিন অনুমতি নেই।'
+              : 'Admin access denied.'
           );
         }
       } finally {
@@ -175,7 +183,7 @@ export function SuperAdminLayout({
     return () => {
       active = false;
     };
-  }, [authReady, user, bn, retryNonce]);
+  }, [authReady, user?.uid, user?.emailVerified, retryNonce]);
 
   useEffect(() => {
     if (route === '/super-admin') {
@@ -235,6 +243,7 @@ export function SuperAdminLayout({
             </button>
             <AppLink
               to="/login"
+              onClick={() => savePendingReturnPath(window.location.pathname)}
               className="block w-full py-2.5 px-4 rounded-xl border border-gray-200 hover:bg-gray-50 text-sm font-medium text-gray-700 transition-colors"
             >
               {bn ? 'ইমেইল ও পাসওয়ার্ড দিয়ে লগইন' : 'Sign in with Email'}

@@ -2,11 +2,12 @@ import React, { useEffect } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
 import { useApp } from '../../context/AppContext';
+import { savePendingReturnPath } from '../../lib/authedFetch';
 
 /**
  * Guards all `/dashboard*` routes.
  * - Shows a calm loading state while Firebase Auth initializes (prevents flicker).
- * - Redirects unauthenticated users to `/login`.
+ * - Saves the requested protected path safely and redirects unauthenticated users to `/login`.
  */
 export function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { currentUser, loading } = useAuth();
@@ -14,6 +15,7 @@ export function ProtectedRoute({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (!loading && !currentUser) {
+      savePendingReturnPath(window.location.pathname);
       if (window.location.pathname !== '/login') {
         window.history.replaceState({}, '', '/login');
       }

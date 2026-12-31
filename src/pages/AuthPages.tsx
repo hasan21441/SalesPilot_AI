@@ -6,6 +6,20 @@ import { AppLink } from '../components/AppLink';
 import { useApp } from '../context/AppContext';
 import { fetchPublicSystemStatus, type PublicSystemStatus } from '../services/superAdminClient';
 import { MOTION_EASE } from '../components/motion/MotionPrimitives';
+import { consumePendingReturnPath } from '../lib/authedFetch';
+import type { RoutePath } from '../types/saas';
+
+function AuthSessionCheckingScreen() {
+  return (
+    <div className="min-h-screen ambient-auth-bg flex flex-col items-center justify-center p-6">
+      <div className="bg-white border border-gray-200/90 rounded-2xl px-8 py-7 shadow-sm flex flex-col items-center gap-3 text-center max-w-sm w-full">
+        <Loader2 size={28} className="animate-spin text-[#D9571A]" />
+        <div className="text-sm font-semibold text-gray-900">সেশন যাচাই করা হচ্ছে...</div>
+        <p className="text-xs text-gray-500">আপনার আগের লগইন অবস্থা পরীক্ষা করা হচ্ছে।</p>
+      </div>
+    </div>
+  );
+}
 
 interface AuthShellProps {
   title: string;
@@ -95,7 +109,7 @@ function PasswordToggleIcon({ visible }: { visible: boolean }) {
 }
 
 export function LoginPage() {
-  const { navigate, signInWithGoogle, loginWithEmail } = useApp();
+  const { navigate, signInWithGoogle, loginWithEmail, user, authReady } = useApp();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -105,6 +119,17 @@ export function LoginPage() {
   const [signingInGoogle, setSigningInGoogle] = useState(false);
   const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
   const [authError, setAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (authReady && user && !loginSuccess) {
+      const target = consumePendingReturnPath('/dashboard') as RoutePath;
+      navigate(target);
+    }
+  }, [authReady, user, loginSuccess, navigate]);
+
+  if (!authReady || (user && !loginSuccess)) {
+    return <AuthSessionCheckingScreen />;
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -120,11 +145,12 @@ export function LoginPage() {
     if (Object.keys(nextErrors).length > 0) return;
 
     setSubmitting(true);
-    const result = await loginWithEmail(email, password);
+    const result = await loginWithEmail(email, password, rememberMe);
     setSubmitting(false);
     if (result.ok) {
       setLoginSuccess(true);
-      window.setTimeout(() => navigate('/dashboard'), 220);
+      const target = consumePendingReturnPath('/dashboard') as RoutePath;
+      window.setTimeout(() => navigate(target), 220);
     } else {
       setAuthError(result.error || 'লগইন সম্পন্ন হয়নি।');
     }
@@ -270,9 +296,12 @@ export function LoginPage() {
           onClick={async () => {
             setSigningInGoogle(true);
             setAuthError(null);
-            const ok = await signInWithGoogle();
+            const ok = await signInWithGoogle(rememberMe);
             setSigningInGoogle(false);
-            if (ok) navigate('/dashboard');
+            if (ok) {
+              const target = consumePendingReturnPath('/dashboard') as RoutePath;
+              navigate(target);
+            }
           }}
           className="w-full py-2.5 px-4 rounded-xl border border-gray-200 hover:bg-gray-50 text-sm font-semibold text-gray-800 inline-flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60"
         >
@@ -295,7 +324,7 @@ export function LoginPage() {
 }
 
 export function RegisterPage() {
-  const { navigate, registerWithEmail, signInWithGoogle } = useApp();
+  const { navigate, registerWithEmail, signInWithGoogle, user, authReady } = useApp();
   const [form, setForm] = useState({
     fullName: '',
     businessName: '',
@@ -314,6 +343,13 @@ export function RegisterPage() {
   const [sysStatus, setSysStatus] = useState<PublicSystemStatus | null>(null);
 
   useEffect(() => {
+    if (authReady && user && !regSuccess) {
+      const target = consumePendingReturnPath('/dashboard') as RoutePath;
+      navigate(target);
+    }
+  }, [authReady, user, regSuccess, navigate]);
+
+  useEffect(() => {
     let active = true;
     fetchPublicSystemStatus()
       .then((s) => {
@@ -324,6 +360,10 @@ export function RegisterPage() {
       active = false;
     };
   }, []);
+
+  if (!authReady || (user && !regSuccess)) {
+    return <AuthSessionCheckingScreen />;
+  }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -357,7 +397,8 @@ export function RegisterPage() {
 
     if (result.ok) {
       setRegSuccess(true);
-      window.setTimeout(() => navigate('/dashboard'), 240);
+      const target = consumePendingReturnPath('/dashboard') as RoutePath;
+      window.setTimeout(() => navigate(target), 240);
     } else {
       setAuthError(result.error || 'অ্যাকাউন্ট তৈরি করা যায়নি।');
     }
@@ -550,9 +591,12 @@ export function RegisterPage() {
           onClick={async () => {
             setSigningInGoogle(true);
             setAuthError(null);
-            const ok = await signInWithGoogle();
+            const ok = await signInWithGoogle(true);
             setSigningInGoogle(false);
-            if (ok) navigate('/dashboard');
+            if (ok) {
+              const target = consumePendingReturnPath('/dashboard') as RoutePath;
+              navigate(target);
+            }
           }}
           className="w-full py-2.5 px-4 rounded-xl border border-gray-200 hover:bg-gray-50 text-sm font-semibold text-gray-800 inline-flex items-center justify-center gap-2.5 transition-colors disabled:opacity-60"
         >

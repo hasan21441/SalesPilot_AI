@@ -38,6 +38,7 @@ import {
 import { useAuth } from '../hooks/useAuth';
 import { readPendingProfile } from './AuthContext';
 import { getRouteTitle, resolveRoute } from '../config/routes';
+import { clearPendingReturnPath } from '../lib/authedFetch';
 
 export interface RegisterEmailInput {
   fullName: string;
@@ -66,9 +67,9 @@ interface AppContextValue {
   overviewStats: TenantOverviewStats | null;
   generalSettings: TenantGeneralSettings | null;
   reloadWorkspace: () => Promise<void>;
-  signInWithGoogle: () => Promise<boolean>;
+  signInWithGoogle: (rememberMe?: boolean) => Promise<boolean>;
   registerWithEmail: (input: RegisterEmailInput) => Promise<AuthActionResult>;
-  loginWithEmail: (email: string, password: string) => Promise<AuthActionResult>;
+  loginWithEmail: (email: string, password: string, rememberMe?: boolean) => Promise<AuthActionResult>;
   sendResetPassword: (email: string) => Promise<AuthActionResult>;
   resendVerificationEmail: () => Promise<AuthActionResult>;
   refreshAuthUser: () => Promise<boolean>;
@@ -331,15 +332,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  const signInWithGoogle = useCallback(async (): Promise<boolean> => {
-    const res = await loginWithGoogle();
-    if (res.ok) {
-      showToast('Google অ্যাকাউন্টে সফলভাবে লগইন হয়েছে!');
-      return true;
-    }
-    showToast(res.error || 'Google লগইন সম্পন্ন হয়নি। আবার চেষ্টা করুন।', 'warning');
-    return false;
-  }, [loginWithGoogle, showToast]);
+  const signInWithGoogle = useCallback(
+    async (rememberMe = true): Promise<boolean> => {
+      const res = await loginWithGoogle(rememberMe);
+      if (res.ok) {
+        showToast('Google অ্যাকাউন্টে সফলভাবে লগইন হয়েছে!');
+        return true;
+      }
+      showToast(res.error || 'Google লগইন সম্পন্ন হয়নি। আবার চেষ্টা করুন।', 'warning');
+      return false;
+    },
+    [loginWithGoogle, showToast]
+  );
 
   const registerWithEmail = useCallback(
     async (input: RegisterEmailInput): Promise<AuthActionResult> => {
@@ -353,8 +357,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const loginWithEmail = useCallback(
-    async (email: string, password: string): Promise<AuthActionResult> => {
-      const res = await login(email, password);
+    async (email: string, password: string, rememberMe = true): Promise<AuthActionResult> => {
+      const res = await login(email, password, rememberMe);
       if (res.ok) {
         showToast('সফলভাবে লগইন হয়েছে!');
       }
@@ -391,6 +395,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [refreshUser, showToast]);
 
   const signOutUser = useCallback(async () => {
+    clearPendingReturnPath();
     await logout();
     showToast('সফলভাবে লগআউট হয়েছেন।', 'info');
   }, [logout, showToast]);

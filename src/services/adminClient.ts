@@ -1,4 +1,5 @@
 import type { User } from 'firebase/auth';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 
 export const PRIMARY_ADMIN_EMAIL = 'rahmanhasanur01@gmail.com';
 
@@ -29,20 +30,15 @@ export function isPrimaryAdminEmail(email: string | null | undefined): boolean {
   return email.trim().toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase();
 }
 
-async function getAuthHeaders(user: User): Promise<Record<string, string>> {
-  const token = await user.getIdToken();
-  return {
-    Authorization: `Bearer ${token}`,
-  };
-}
-
 export async function fetchPackageInfo(user: User): Promise<PackageInfoResponse> {
-  const headers = await getAuthHeaders(user);
-  const res = await fetch('/api/admin/package-info', {
-    method: 'GET',
-    headers,
-    cache: 'no-store',
-  });
+  const res = await fetchWithFirebaseAuth(
+    '/api/admin/package-info',
+    {
+      method: 'GET',
+      cache: 'no-store',
+    },
+    { user }
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'প্যাকেজ তথ্য লোড করা যায়নি।');
@@ -51,11 +47,13 @@ export async function fetchPackageInfo(user: User): Promise<PackageInfoResponse>
 }
 
 export async function rebuildNetlifyPackage(user: User): Promise<PackageInfoResponse> {
-  const headers = await getAuthHeaders(user);
-  const res = await fetch('/api/admin/netlify-drop/rebuild', {
-    method: 'POST',
-    headers,
-  });
+  const res = await fetchWithFirebaseAuth(
+    '/api/admin/netlify-drop/rebuild',
+    {
+      method: 'POST',
+    },
+    { user }
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data?.error || 'নতুন প্রোডাকশন বিল্ড তৈরি করা যায়নি।');
@@ -89,12 +87,14 @@ async function downloadDropZipFromUrl(
   fileCount: number;
   sizeBytes: number;
 }> {
-  const headers = await getAuthHeaders(user);
-  const res = await fetch(endpoint, {
-    method: 'GET',
-    headers,
-    cache: 'no-store',
-  });
+  const res = await fetchWithFirebaseAuth(
+    endpoint,
+    {
+      method: 'GET',
+      cache: 'no-store',
+    },
+    { user }
+  );
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data?.error || `${label} প্যাকেজ ডাউনলোড করা যায়নি।`);

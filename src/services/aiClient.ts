@@ -1,17 +1,7 @@
-import { auth } from '../lib/firebase';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 import type { AIAgentConfig, KnowledgeBaseData, ProductItem } from '../types/saas';
 
-async function getAiAuthHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('AI ফিচার ব্যবহার করতে অনুগ্রহ করে প্রথমে লগইন করুন।');
-  }
-  const token = await user.getIdToken();
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-}
+const AI_LOGIN_REQUIRED_MSG = 'AI ফিচার ব্যবহার করতে অনুগ্রহ করে প্রথমে লগইন করুন।';
 
 export interface GenerateReplyResponse {
   reply: string;
@@ -51,12 +41,13 @@ export async function generateLiveAIReply(params: {
   channel?: 'messenger' | 'whatsapp' | 'instagram' | 'web_chat';
   signal?: AbortSignal;
 }): Promise<GenerateReplyResponse> {
-  const headers = await getAiAuthHeaders();
-  const res = await fetch('/api/ai/generate-reply', {
-    method: 'POST',
-    headers,
-    signal: params.signal,
-    body: JSON.stringify({
+  const res = await fetchWithFirebaseAuth(
+    '/api/ai/generate-reply',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
+      body: JSON.stringify({
       businessName: params.businessName,
       message: params.message,
       channel: params.channel ?? 'messenger',
@@ -80,7 +71,9 @@ export async function generateLiveAIReply(params: {
       knowledgeBase: params.knowledgeBase,
       history: params.history ?? [],
     }),
-  });
+    },
+    { notSignedInMessage: AI_LOGIN_REQUIRED_MSG }
+  );
 
   const data = (await res.json().catch(() => ({}))) as Partial<GenerateReplyResponse> & {
     error?: string;
@@ -102,16 +95,19 @@ export async function ingestMerchantKnowledge(params: {
   instruction: string;
   signal?: AbortSignal;
 }): Promise<KnowledgeIngestResponse> {
-  const headers = await getAiAuthHeaders();
-  const res = await fetch('/api/ai/knowledge/ingest', {
-    method: 'POST',
-    headers,
-    signal: params.signal,
-    body: JSON.stringify({
-      businessName: params.businessName,
-      instruction: params.instruction,
-    }),
-  });
+  const res = await fetchWithFirebaseAuth(
+    '/api/ai/knowledge/ingest',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
+      body: JSON.stringify({
+        businessName: params.businessName,
+        instruction: params.instruction,
+      }),
+    },
+    { notSignedInMessage: AI_LOGIN_REQUIRED_MSG }
+  );
 
   const data = (await res.json().catch(() => ({}))) as Partial<KnowledgeIngestResponse> & {
     error?: string;

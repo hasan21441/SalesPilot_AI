@@ -1,6 +1,7 @@
 import { type User } from 'firebase/auth';
 import { collection, getDocs, limit, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, withFirestoreRetry } from '../lib/firebase';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 import type {
   ConnectedFacebookPage,
   FacebookConnectionStatus,
@@ -8,13 +9,7 @@ import type {
   MetaConfigStatus,
 } from '../types/meta';
 
-async function getBearerHeaders(user: User): Promise<Record<string, string>> {
-  const token = await user.getIdToken();
-  return {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
+
 
 function toIsoString(val: unknown): string {
   if (val && typeof val === 'object' && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
@@ -38,12 +33,14 @@ function normalizeStatus(val: unknown): FacebookConnectionStatus {
 }
 
 export async function fetchMetaConfigStatus(user: User): Promise<MetaConfigStatus> {
-  const headers = await getBearerHeaders(user);
-  const resp = await fetch('/api/meta/config-status', {
-    method: 'GET',
-    headers,
-    credentials: 'include',
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/config-status',
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
   const data = (await resp.json()) as MetaConfigStatus & { error?: string };
   if (!resp.ok) {
     throw new Error(data.error || 'Meta কনফিগারেশন স্ট্যাটাস লোড করা যায়নি।');
@@ -52,12 +49,14 @@ export async function fetchMetaConfigStatus(user: User): Promise<MetaConfigStatu
 }
 
 export async function startMetaOAuthFlow(user: User): Promise<string> {
-  const headers = await getBearerHeaders(user);
-  const resp = await fetch('/api/meta/oauth/start', {
-    method: 'GET',
-    headers,
-    credentials: 'include',
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/oauth/start',
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
   const data = (await resp.json()) as { url?: string; error?: string };
   if (!resp.ok || !data.url) {
     throw new Error(data.error || 'Facebook OAuth শুরু করা যায়নি।');
@@ -66,12 +65,14 @@ export async function startMetaOAuthFlow(user: User): Promise<string> {
 }
 
 export async function fetchAvailableMetaPages(user: User): Promise<MetaAvailablePagesResponse> {
-  const headers = await getBearerHeaders(user);
-  const resp = await fetch('/api/meta/pages', {
-    method: 'GET',
-    headers,
-    credentials: 'include',
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/pages',
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
   const data = (await resp.json()) as MetaAvailablePagesResponse & { error?: string };
   if (!resp.ok) {
     throw new Error(data.error || 'পাওয়া Facebook পেজগুলো লোড করা যায়নি।');
@@ -87,13 +88,16 @@ export async function connectSelectedMetaPages(
   connected: ConnectedFacebookPage[];
   errors: Array<{ pageId: string; error: string }>;
 }> {
-  const headers = await getBearerHeaders(user);
-  const resp = await fetch('/api/meta/pages/connect', {
-    method: 'POST',
-    headers,
-    credentials: 'include',
-    body: JSON.stringify({ pageIds }),
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/pages/connect',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ pageIds }),
+    },
+    { user }
+  );
   const data = (await resp.json()) as {
     ok?: boolean;
     connected?: ConnectedFacebookPage[];
@@ -113,12 +117,14 @@ export async function connectSelectedMetaPages(
 export async function fetchMetaPagesStatusFromServer(
   user: User
 ): Promise<{ pages: ConnectedFacebookPage[]; config: MetaConfigStatus }> {
-  const headers = await getBearerHeaders(user);
-  const resp = await fetch('/api/meta/pages/status', {
-    method: 'GET',
-    headers,
-    credentials: 'include',
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/pages/status',
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
   const data = (await resp.json()) as {
     pages?: ConnectedFacebookPage[];
     config?: MetaConfigStatus;
@@ -137,13 +143,16 @@ export async function validateMetaPageToken(
   user: User,
   pageId: string
 ): Promise<{ ok: boolean; message: string; page: ConnectedFacebookPage | null }> {
-  const headers = await getBearerHeaders(user);
-  const resp = await fetch('/api/meta/pages/validate-token', {
-    method: 'POST',
-    headers,
-    credentials: 'include',
-    body: JSON.stringify({ pageId }),
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/pages/validate-token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ pageId }),
+    },
+    { user }
+  );
   const data = (await resp.json()) as {
     ok?: boolean;
     message?: string;
@@ -164,13 +173,16 @@ export async function disconnectMetaPage(
   user: User,
   pageId: string
 ): Promise<{ ok: boolean; message: string; page: ConnectedFacebookPage | null }> {
-  const headers = await getBearerHeaders(user);
-  const resp = await fetch('/api/meta/pages/disconnect', {
-    method: 'POST',
-    headers,
-    credentials: 'include',
-    body: JSON.stringify({ pageId }),
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/pages/disconnect',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ pageId }),
+    },
+    { user }
+  );
   const data = (await resp.json()) as {
     ok?: boolean;
     message?: string;

@@ -130,7 +130,7 @@ export function AdminPanelView() {
     return () => {
       active = false;
     };
-  }, [authReady, user]);
+  }, [authReady, user?.uid, user?.emailVerified]);
 
   // Live backend API probes and vault state are managed inside <BackendApiHub />
 

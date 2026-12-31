@@ -70,9 +70,9 @@ export interface AuthContextValue {
   tenantId: string | null;
   loading: boolean;
   isEmailVerified: boolean;
-  login: (email: string, password: string) => Promise<AuthOperationResult>;
+  login: (email: string, password: string, rememberMe?: boolean) => Promise<AuthOperationResult>;
   register: (input: RegisterUserInput) => Promise<AuthOperationResult>;
-  loginWithGoogle: () => Promise<AuthOperationResult>;
+  loginWithGoogle: (rememberMe?: boolean) => Promise<AuthOperationResult>;
   logout: () => Promise<void>;
   resetPassword: (email: string) => Promise<AuthOperationResult>;
   resendVerification: () => Promise<AuthOperationResult>;
@@ -87,6 +87,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const authSeqRef = React.useRef(0);
 
   const loadOrProvisionProfile = useCallback(async (user: User): Promise<UserProfile | null> => {
     const pending = readPendingProfile(user.uid);
@@ -125,11 +126,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let active = true;
     const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      const seq = ++authSeqRef.current;
       if (!active) return;
       setCurrentUser(nextUser);
       if (nextUser) {
         const profile = await loadOrProvisionProfile(nextUser);
-        if (active) {
+        if (active && seq === authSeqRef.current) {
           setUserProfile(profile);
           setLoading(false);
         }
@@ -138,6 +140,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setLoading(false);
       }
     });
+
+    // Ensure loading does not stall forever if persistence restoration resolves cleanly
+    if (typeof auth.authStateReady === 'function') {
+      void auth.authStateReady().then(() => {
+        if (active && !auth.currentUser && authSeqRef.current === 0) {
+          setLoading(false);
+        }
+      }).catch(() => {});
+    }
+
     return () => {
       active = false;
       unsubscribe();
@@ -164,19 +176,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [loadOrProvisionProfile]
   );
 
-  const login = useCallback(async (email: string, password: string): Promise<AuthOperationResult> => {
-    try {
-      const user = await loginWithEmailAndPassword(email, password);
-      setCurrentUser(user);
-      return { ok: true, needsVerification: !user.emailVerified };
-    } catch (error) {
-      return { ok: false, error: mapFirebaseAuthError(error) };
-    }
-  }, []);
+  const login = useCallback(
+    async (email: string, password: string, rememberMe = true): Promise<AuthOperationResult> => {
+      try {
+        const user = await loginWithEmailAndPassword(email, password, rememberMe);
+        setCurrentUser(user);
+        return { ok: true, needsVerification: !user.emailVerified };
+      } catch (error) {
+        return { ok: false, error: mapFirebaseAuthError(error) };
+      }
+    },
+    []
+  );
 
-  const loginWithGoogle = useCallback(async (): Promise<AuthOperationResult> => {
+  const loginWithGoogle = useCallback(async (rememberMe = true): Promise<AuthOperationResult> => {
     try {
-      const user = await signInWithGooglePopup();
+      const user = await signInWithGooglePopup(rememberMe);
       setCurrentUser(user);
       return { ok: true, needsVerification: !user.emailVerified };
     } catch (error) {
@@ -185,7 +200,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
+    const prevUid = auth.currentUser?.uid;
+    authSeqRef.current += 1;
     await logoutUser();
+    if (prevUid) clearPendingProfile(prevUid);
     setCurrentUser(null);
     setUserProfile(null);
   }, []);

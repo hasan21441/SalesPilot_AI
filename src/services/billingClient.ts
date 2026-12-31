@@ -1,4 +1,4 @@
-import { auth } from '../lib/firebase';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 
 export type PaymentGatewayId = 'uddoktapay' | 'bkash';
 export type PaymentStatus =
@@ -132,15 +132,7 @@ export interface BillingSummaryResponse {
   criticalCreditThreshold: number;
 }
 
-async function getBearerHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('অনুগ্রহ করে প্রথমে লগইন করুন।');
-  const idToken = await user.getIdToken();
-  return {
-    Authorization: `Bearer ${idToken}`,
-    'Content-Type': 'application/json',
-  };
-}
+const BILLING_LOGIN_MSG = 'অনুগ্রহ করে প্রথমে লগইন করুন।';
 
 export async function fetchPublicBillingPackages(): Promise<{
   packages: BillingPackage[];
@@ -160,8 +152,7 @@ export async function fetchPublicBillingPackages(): Promise<{
 }
 
 export async function fetchBillingSummary(): Promise<BillingSummaryResponse> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/billing/summary', { headers });
+  const resp = await fetchWithFirebaseAuth('/api/billing/summary', {}, { notSignedInMessage: BILLING_LOGIN_MSG });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     throw new Error(data.error || 'বিলিং তথ্য লোড করা যায়নি।');
@@ -181,12 +172,15 @@ export async function initiateCreditCheckout(params: {
   errorCode?: string;
   missingEnvVars?: string[];
 }> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/billing/checkout', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(params),
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/billing/checkout',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    { notSignedInMessage: BILLING_LOGIN_MSG }
+  );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     return {
@@ -209,12 +203,15 @@ export async function verifyTenantPaymentStatus(paymentId: string): Promise<{
   status: string;
   message?: string;
 }> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/billing/payments/verify', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ paymentId }),
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/billing/payments/verify',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ paymentId }),
+    },
+    { notSignedInMessage: BILLING_LOGIN_MSG }
+  );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     return { ok: false, status: 'failed', message: data.error || 'পেমেন্ট যাচাই করা যায়নি।' };
@@ -233,8 +230,11 @@ export async function fetchUserCreditsSummary(): Promise<{
   pricing: UserCreditPricingSettings;
   lowBalanceWarning: boolean;
 }> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/user/credits', { headers, cache: 'no-store' });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/user/credits',
+    { cache: 'no-store' },
+    { notSignedInMessage: BILLING_LOGIN_MSG }
+  );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     throw new Error(data.error || 'ক্রেডিট তথ্য লোড করা যায়নি।');
@@ -254,8 +254,11 @@ export async function fetchUserAIUsage(): Promise<{
   };
   records: UserAIUsageRecord[];
 }> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/user/usage', { headers, cache: 'no-store' });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/user/usage',
+    { cache: 'no-store' },
+    { notSignedInMessage: BILLING_LOGIN_MSG }
+  );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     throw new Error(data.error || 'AI ব্যবহারের ইতিহাস লোড করা যায়নি।');

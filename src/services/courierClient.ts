@@ -1,4 +1,5 @@
 import type { User } from 'firebase/auth';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 
 export interface SafeCourierConfig {
   connected: boolean;
@@ -56,10 +57,7 @@ export interface TrackOrderResponse {
 export async function fetchSteadfastConfig(
   user: User
 ): Promise<{ ok: boolean; config?: SafeCourierConfig; error?: string }> {
-  const token = await user.getIdToken();
-  const resp = await fetch('/api/courier/steadfast/config', {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const resp = await fetchWithFirebaseAuth('/api/courier/steadfast/config', {}, { user });
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean;
     config?: SafeCourierConfig;
@@ -83,15 +81,15 @@ export async function saveSteadfastConfig(
     pickupInfo: string;
   }
 ): Promise<{ ok: boolean; config?: SafeCourierConfig; message?: string; error?: string }> {
-  const token = await user.getIdToken();
-  const resp = await fetch('/api/courier/steadfast/config', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
+  const resp = await fetchWithFirebaseAuth(
+    '/api/courier/steadfast/config',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
+    { user }
+  );
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean;
     config?: SafeCourierConfig;
@@ -107,11 +105,11 @@ export async function saveSteadfastConfig(
 export async function disconnectSteadfastConfig(
   user: User
 ): Promise<{ ok: boolean; config?: SafeCourierConfig; message?: string; error?: string }> {
-  const token = await user.getIdToken();
-  const resp = await fetch('/api/courier/steadfast/config', {
-    method: 'DELETE',
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/courier/steadfast/config',
+    { method: 'DELETE' },
+    { user }
+  );
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean;
     config?: SafeCourierConfig;
@@ -128,15 +126,15 @@ export async function bookSingleSteadfastOrder(
   user: User,
   payload: BookOrderOverride
 ): Promise<BookOrderResponse> {
-  const token = await user.getIdToken();
-  const resp = await fetch('/api/courier/steadfast/book', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
+  const resp = await fetchWithFirebaseAuth(
+    '/api/courier/steadfast/book',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     },
-    body: JSON.stringify(payload),
-  });
+    { user }
+  );
   const data = (await resp.json().catch(() => ({}))) as BookOrderResponse;
   return {
     ...data,
@@ -150,15 +148,15 @@ export async function bookBulkSteadfastOrders(
   user: User,
   orderIds: string[]
 ): Promise<BulkBookResponse> {
-  const token = await user.getIdToken();
-  const resp = await fetch('/api/courier/steadfast/book-bulk', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
+  const resp = await fetchWithFirebaseAuth(
+    '/api/courier/steadfast/book-bulk',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderIds }),
     },
-    body: JSON.stringify({ orderIds }),
-  });
+    { user }
+  );
   const data = (await resp.json().catch(() => ({}))) as BulkBookResponse;
   if (!resp.ok && !Array.isArray(data.results)) {
     return {
@@ -177,15 +175,15 @@ export async function trackSteadfastOrder(
   user: User,
   orderId: string
 ): Promise<TrackOrderResponse> {
-  const token = await user.getIdToken();
-  const resp = await fetch('/api/courier/steadfast/track', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
+  const resp = await fetchWithFirebaseAuth(
+    '/api/courier/steadfast/track',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orderId }),
     },
-    body: JSON.stringify({ orderId }),
-  });
+    { user }
+  );
   const data = (await resp.json().catch(() => ({}))) as TrackOrderResponse;
   return {
     ...data,
@@ -204,7 +202,6 @@ export async function downloadServerOrdersCsv(
     ids?: string[];
   }
 ): Promise<{ ok: boolean; error?: string }> {
-  const token = await user.getIdToken();
   const params = new URLSearchParams();
   if (filters.status && filters.status !== 'all') params.set('status', filters.status);
   if (filters.courierStatus && filters.courierStatus !== 'all') {
@@ -214,9 +211,11 @@ export async function downloadServerOrdersCsv(
   if (filters.to) params.set('to', filters.to);
   if (filters.ids && filters.ids.length > 0) params.set('ids', filters.ids.join(','));
 
-  const resp = await fetch(`/api/orders/export-csv?${params.toString()}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const resp = await fetchWithFirebaseAuth(
+    `/api/orders/export-csv?${params.toString()}`,
+    {},
+    { user }
+  );
   if (!resp.ok) {
     const err = (await resp.json().catch(() => ({}))) as { error?: string };
     return { ok: false, error: err.error || 'CSV ডাউনলোড করা যায়নি।' };

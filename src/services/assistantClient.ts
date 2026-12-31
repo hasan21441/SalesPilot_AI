@@ -1,4 +1,5 @@
 import type { User } from 'firebase/auth';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 
 export const ASSISTANT_WELCOME_MESSAGE_BN =
   'স্বাগতম! আমি আপনার SalesPilot AI Assistant। আপনার Subscription, Credit, Dashboard Setup অথবা Technical সমস্যায় সাহায্য করতে প্রস্তুত।';
@@ -58,20 +59,12 @@ export interface AssistantDonePayload {
   ticketCreated?: SupportRequestTicket | null;
 }
 
-async function getBearerHeader(user: User): Promise<Record<string, string>> {
-  const token = await user.getIdToken();
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${token}`,
-  };
-}
-
 export async function fetchAssistantHistory(user: User): Promise<AssistantHistoryPayload> {
-  const headers = await getBearerHeader(user);
-  const res = await fetch('/api/assistant/history', {
-    method: 'GET',
-    headers,
-  });
+  const res = await fetchWithFirebaseAuth(
+    '/api/assistant/history',
+    { method: 'GET' },
+    { user }
+  );
   const data = (await res.json().catch(() => ({}))) as Partial<AssistantHistoryPayload> & {
     error?: string;
   };
@@ -97,11 +90,11 @@ export async function fetchAssistantHistory(user: User): Promise<AssistantHistor
 export async function resetAssistantHistory(
   user: User
 ): Promise<{ welcomeMessage: string; quota?: AssistantUsageStats }> {
-  const headers = await getBearerHeader(user);
-  const res = await fetch('/api/assistant/history', {
-    method: 'DELETE',
-    headers,
-  });
+  const res = await fetchWithFirebaseAuth(
+    '/api/assistant/history',
+    { method: 'DELETE' },
+    { user }
+  );
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     error?: string;
@@ -120,11 +113,11 @@ export async function resetAssistantHistory(
 export async function fetchTenantSupportRequests(
   user: User
 ): Promise<SupportRequestTicket[]> {
-  const headers = await getBearerHeader(user);
-  const res = await fetch('/api/assistant/support-requests', {
-    method: 'GET',
-    headers,
-  });
+  const res = await fetchWithFirebaseAuth(
+    '/api/assistant/support-requests',
+    { method: 'GET' },
+    { user }
+  );
   const data = (await res.json().catch(() => ({}))) as {
     ok?: boolean;
     tickets?: SupportRequestTicket[];
@@ -144,16 +137,19 @@ export async function streamAssistantChat(params: {
   onDone: (payload: AssistantDonePayload) => void;
   onError: (err: { error: string; errorCode?: string; quota?: AssistantUsageStats }) => void;
 }): Promise<void> {
-  const headers = await getBearerHeader(params.user);
-  const res = await fetch('/api/assistant/chat?stream=1', {
-    method: 'POST',
-    headers: {
-      ...headers,
-      Accept: 'text/event-stream',
+  const res = await fetchWithFirebaseAuth(
+    '/api/assistant/chat?stream=1',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({ message: params.message }),
+      signal: params.signal,
     },
-    body: JSON.stringify({ message: params.message }),
-    signal: params.signal,
-  });
+    { user: params.user }
+  );
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
 

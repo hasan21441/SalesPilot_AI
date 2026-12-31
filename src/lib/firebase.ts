@@ -1,5 +1,13 @@
 import { getApp, getApps, initializeApp, type FirebaseApp, type FirebaseOptions } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, type Auth } from 'firebase/auth';
+import {
+  browserLocalPersistence,
+  browserPopupRedirectResolver,
+  getAuth,
+  GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  initializeAuth,
+  type Auth,
+} from 'firebase/auth';
 import {
   doc,
   enableNetwork,
@@ -85,9 +93,23 @@ function createFirestoreInstance(firebaseApp: FirebaseApp, databaseId: string): 
   }
 }
 
+function createAuthInstance(firebaseApp: FirebaseApp): Auth {
+  if (typeof window !== 'undefined') {
+    try {
+      return initializeAuth(firebaseApp, {
+        persistence: [browserLocalPersistence, indexedDBLocalPersistence],
+        popupRedirectResolver: browserPopupRedirectResolver,
+      });
+    } catch {
+      return getAuth(firebaseApp);
+    }
+  }
+  return getAuth(firebaseApp);
+}
+
 // CRITICAL: always connect to the provisioned named Firestore databaseId
 export const db: Firestore = createFirestoreInstance(app, resolved.databaseId);
-export const auth: Auth = getAuth(app);
+export const auth: Auth = createAuthInstance(app);
 export const storage: FirebaseStorage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });

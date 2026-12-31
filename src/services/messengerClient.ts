@@ -6,7 +6,8 @@ import {
   query,
   where,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType, withFirestoreRetry } from '../lib/firebase';
+import { db, handleFirestoreError, OperationType, withFirestoreRetry } from '../lib/firebase';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 
 export interface LiveMessengerConversation {
   conversationId: string;
@@ -53,15 +54,7 @@ export interface MessengerWebhookHealth {
   webhookUrl: string;
 }
 
-async function getBearerHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('অনুগ্রহ করে প্রথমে লগইন করুন।');
-  const idToken = await user.getIdToken();
-  return {
-    Authorization: `Bearer ${idToken}`,
-    'Content-Type': 'application/json',
-  };
-}
+const MESSENGER_LOGIN_MSG = 'অনুগ্রহ করে প্রথমে লগইন করুন।';
 
 function toIsoString(val: unknown): string {
   if (typeof val === 'string') return val;
@@ -161,8 +154,7 @@ export async function listLiveConversationMessages(
 }
 
 export async function fetchMessengerHealth(): Promise<MessengerWebhookHealth> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/messenger/health', { headers });
+  const resp = await fetchWithFirebaseAuth('/api/messenger/health', {}, { notSignedInMessage: MESSENGER_LOGIN_MSG });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     throw new Error(data.error || 'Webhook স্ট্যাটাস লোড করা যায়নি।');
@@ -179,12 +171,15 @@ export async function sendManualMessengerReply(
   humanTakeoverUntil: string;
   aiEnabled: boolean;
 }> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/messenger/send-reply', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ conversationId, text }),
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/messenger/send-reply',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId, text }),
+    },
+    { notSignedInMessage: MESSENGER_LOGIN_MSG }
+  );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     throw new Error(data.error || 'Facebook Messenger-এ মেসেজ পাঠানো যায়নি।');
@@ -196,12 +191,15 @@ export async function toggleConversationAI(
   conversationId: string,
   aiEnabled: boolean
 ): Promise<{ ok: boolean; aiEnabled: boolean; pauseReason: string }> {
-  const headers = await getBearerHeaders();
-  const resp = await fetch('/api/messenger/toggle-ai', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ conversationId, aiEnabled }),
-  });
+  const resp = await fetchWithFirebaseAuth(
+    '/api/messenger/toggle-ai',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversationId, aiEnabled }),
+    },
+    { notSignedInMessage: MESSENGER_LOGIN_MSG }
+  );
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     throw new Error(data.error || 'AI স্ট্যাটাস আপডেট করা যায়নি।');

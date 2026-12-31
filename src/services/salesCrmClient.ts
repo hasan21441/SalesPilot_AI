@@ -1,4 +1,5 @@
 import type { User } from 'firebase/auth';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 
 export type LeadStatus =
   | 'New'
@@ -107,15 +108,15 @@ async function authedJson<T>(
   url: string,
   options?: { method?: string; body?: unknown }
 ): Promise<T> {
-  const token = await user.getIdToken();
-  const resp = await fetch(url, {
-    method: options?.method || 'GET',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      ...(options?.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+  const resp = await fetchWithFirebaseAuth(
+    url,
+    {
+      method: options?.method || 'GET',
+      headers: options?.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
     },
-    body: options?.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+    { user }
+  );
   const data = (await resp.json().catch(() => ({}))) as { error?: string } & T;
   if (!resp.ok) {
     throw new Error(data.error || `Request failed (${resp.status})`);

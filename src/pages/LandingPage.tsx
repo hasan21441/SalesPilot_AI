@@ -20,6 +20,7 @@ import { BrandMark } from '../components/BrandMark';
 import { AppLink } from '../components/AppLink';
 import { ChannelGlyph } from '../components/ChannelGlyph';
 import { platformFaqItems } from '../data/platformFaq';
+import { useApp } from '../context/AppContext';
 import {
   AnimatedCollapse,
   AnimatedModal,
@@ -105,6 +106,8 @@ const steps = [
 
 export function LandingPage() {
   const reduced = useReducedMotion();
+  const { user, authReady } = useApp();
+  const isSignedIn = Boolean(authReady && user);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
@@ -165,18 +168,30 @@ export function LandingPage() {
           </nav>
 
           <div className="hidden sm:flex items-center gap-3 shrink-0">
-            <AppLink
-              to="/login"
-              className="px-4 py-2 text-sm font-semibold text-gray-700 hover:text-[#D9571A] transition-colors whitespace-nowrap shrink-0"
-            >
-              লগইন
-            </AppLink>
-            <AppLink
-              to="/register"
-              className="px-4 py-2.5 text-sm font-semibold text-white bg-[#D9571A] hover:bg-[#B8420E] rounded-xl transition-colors whitespace-nowrap shrink-0 shadow-sm"
-            >
-              বিনামূল্যে শুরু করুন
-            </AppLink>
+            {isSignedIn ? (
+              <AppLink
+                to="/dashboard"
+                className="px-4 py-2.5 text-sm font-semibold text-white bg-[#D9571A] hover:bg-[#B8420E] rounded-xl transition-colors whitespace-nowrap shrink-0 shadow-sm inline-flex items-center gap-1.5"
+              >
+                ড্যাশবোর্ডে যান
+                <ArrowRight size={15} />
+              </AppLink>
+            ) : (
+              <>
+                <AppLink
+                  to="/login"
+                  className="px-4 py-2 text-sm font-semibold text-gray-700 hover:text-[#D9571A] transition-colors whitespace-nowrap shrink-0"
+                >
+                  লগইন
+                </AppLink>
+                <AppLink
+                  to="/register"
+                  className="px-4 py-2.5 text-sm font-semibold text-white bg-[#D9571A] hover:bg-[#B8420E] rounded-xl transition-colors whitespace-nowrap shrink-0 shadow-sm"
+                >
+                  বিনামূল্যে শুরু করুন
+                </AppLink>
+              </>
+            )}
           </div>
 
           <button
@@ -202,20 +217,32 @@ export function LandingPage() {
               </a>
             ))}
             <div className="pt-3 mt-2 border-t border-gray-100 grid grid-cols-2 gap-2.5">
-              <AppLink
-                to="/login"
-                onClick={() => setMobileMenuOpen(false)}
-                className="py-2.5 px-4 rounded-xl border border-gray-200 text-sm font-semibold text-gray-800 text-center"
-              >
-                লগইন
-              </AppLink>
-              <AppLink
-                to="/register"
-                onClick={() => setMobileMenuOpen(false)}
-                className="py-2.5 px-4 rounded-xl bg-[#D9571A] text-white text-sm font-semibold text-center"
-              >
-                শুরু করুন
-              </AppLink>
+              {isSignedIn ? (
+                <AppLink
+                  to="/dashboard"
+                  onClick={() => setMobileMenuOpen(false)}
+                  className="col-span-2 py-2.5 px-4 rounded-xl bg-[#D9571A] text-white text-sm font-semibold text-center"
+                >
+                  ড্যাশবোর্ডে যান
+                </AppLink>
+              ) : (
+                <>
+                  <AppLink
+                    to="/login"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="py-2.5 px-4 rounded-xl border border-gray-200 text-sm font-semibold text-gray-800 text-center"
+                  >
+                    লগইন
+                  </AppLink>
+                  <AppLink
+                    to="/register"
+                    onClick={() => setMobileMenuOpen(false)}
+                    className="py-2.5 px-4 rounded-xl bg-[#D9571A] text-white text-sm font-semibold text-center"
+                  >
+                    শুরু করুন
+                  </AppLink>
+                </>
+              )}
             </div>
           </div>
         </AnimatedCollapse>

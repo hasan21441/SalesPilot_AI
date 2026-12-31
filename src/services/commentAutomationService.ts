@@ -1,4 +1,5 @@
 import type { User } from 'firebase/auth';
+import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 import {
   collection,
   deleteDoc,
@@ -235,11 +236,11 @@ export async function fetchPagePostsFromServer(
   user: User,
   pageId: string
 ): Promise<{ ok: boolean; posts: FacebookPostItem[]; error?: string }> {
-  const token = await user.getIdToken();
-  const resp = await fetch(`/api/meta/pages/${encodeURIComponent(pageId)}/posts`, {
-    method: 'GET',
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/pages/${encodeURIComponent(pageId)}/posts`,
+    { method: 'GET' },
+    { user }
+  );
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean;
     posts?: FacebookPostItem[];

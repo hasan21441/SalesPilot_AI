@@ -1,7 +1,9 @@
 import {
   browserLocalPersistence,
+  browserSessionPersistence,
   createUserWithEmailAndPassword,
   EmailAuthProvider,
+  indexedDBLocalPersistence,
   reauthenticateWithCredential,
   sendEmailVerification,
   sendPasswordResetEmail,
@@ -16,10 +18,31 @@ import {
 import { auth, googleProvider } from '../lib/firebase';
 import type { RegisterUserInput } from '../types/user';
 
-// Ensure auth state persists reliably across page reloads
-void setPersistence(auth, browserLocalPersistence).catch(() => {
-  // Ignore persistence fallback errors in restricted iframe environments
-});
+/**
+ * Ensures Firebase Auth persistence is applied BEFORE signing in.
+ * Defaults to `browserLocalPersistence` so sessions survive page refreshes,
+ * tab closes, and browser restarts on both desktop and mobile browsers.
+ * Falls back cleanly to `indexedDBLocalPersistence` if localStorage is blocked.
+ */
+export async function ensureAuthPersistence(rememberMe = true): Promise<void> {
+  if (!rememberMe) {
+    try {
+      await setPersistence(auth, browserSessionPersistence);
+      return;
+    } catch {
+      // Fall through to local persistence attempts below
+    }
+  }
+  try {
+    await setPersistence(auth, browserLocalPersistence);
+  } catch {
+    try {
+      await setPersistence(auth, indexedDBLocalPersistence);
+    } catch {
+      // Restricted browser/iframe contexts may block persistent storage; allow sign-in to proceed.
+    }
+  }
+}
 
 export function mapFirebaseAuthError(error: unknown): string {
   const code =
@@ -55,6 +78,7 @@ export function mapFirebaseAuthError(error: unknown): string {
 }
 
 export async function registerWithEmailAndPassword(input: RegisterUserInput): Promise<User> {
+  await ensureAuthPersistence(true);
   const cred = await createUserWithEmailAndPassword(auth, input.email.trim(), input.password);
   await updateProfile(cred.user, {
     displayName: input.fullName.trim(),
@@ -67,12 +91,18 @@ export async function registerWithEmailAndPassword(input: RegisterUserInput): Pr
   return cred.user;
 }
 
-export async function loginWithEmailAndPassword(email: string, password: string): Promise<User> {
+export async function loginWithEmailAndPassword(
+  email: string,
+  password: string,
+  rememberMe = true
+): Promise<User> {
+  await ensureAuthPersistence(rememberMe);
   const cred = await signInWithEmailAndPassword(auth, email.trim(), password);
   return cred.user;
 }
 
-export async function signInWithGooglePopup(): Promise<User> {
+export async function signInWithGooglePopup(rememberMe = true): Promise<User> {
+  await ensureAuthPersistence(rememberMe);
   const cred = await signInWithPopup(auth, googleProvider);
   return cred.user;
 }
