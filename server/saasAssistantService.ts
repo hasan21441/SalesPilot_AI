@@ -30,8 +30,13 @@ import {
   addUsage,
   callGroqWithBackoff,
   createGroqClient,
+  extractGroqHttpStatus,
   getConfiguredGroqModel,
+  getGroqReasoningParams,
+  isUnsupportedReasoningEffortError,
+  logGroqError,
   mapGroqError,
+  resolveGroqMaxTokens,
   sanitizeGroqErrorMessage,
   streamGroqChatCompletion,
   type GroqChatCreateFn,
@@ -132,12 +137,44 @@ function readJsonFile<T>(filePath: string, fallback: T): T {
   }
 }
 
-function writeJsonFile(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmp, filePath);
+function writeJsonFile(filePath: string, data: unknown): boolean {
+  try {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+    return true;
+  } catch (err) {
+    logGroqError('saas_assistant_fs', {
+      op: 'writeJsonFile',
+      errorMessage: sanitizeGroqErrorMessage(err),
+    });
+    return false;
+  }
+}
+
+function mapAssistantErrorToBengali(errorCode: string, model: string): string {
+  switch (errorCode) {
+    case 'GROQ_KEY_MISSING':
+      return 'GROQ_API_KEY কনফিগার করা নেই। সুপার অ্যাডমিন Settings বা Vercel Environment Variables থেকে Groq API Key সেট করুন। (GROQ_KEY_MISSING)';
+    case 'GROQ_AUTH_ERROR':
+      return 'Groq API Key সঠিক নয় বা বাতিল করা হয়েছে। Vercel / Admin Settings-এ GROQ_API_KEY যাচাই করুন। (GROQ_AUTH_ERROR)';
+    case 'GROQ_INVALID_MODEL':
+      return `কনফিগার করা Groq মডেলটি ("${model}") অনুপলব্ধ বা অবৈধ। সুপার অ্যাডমিন Settings বা GROQ_MODEL যাচাই করুন। (GROQ_INVALID_MODEL)`;
+    case 'GROQ_QUOTA_EXCEEDED':
+      return 'Groq API কোটা বা বিলিং সীমা শেষ হয়ে গেছে। (GROQ_QUOTA_EXCEEDED)';
+    case 'GROQ_RATE_LIMIT':
+      return 'Groq API-তে এই মুহূর্তে অনেক অনুরোধ যাচ্ছে। কিছুক্ষণ পর আবার চেষ্টা করুন। (GROQ_RATE_LIMIT)';
+    case 'GROQ_TIMEOUT':
+      return 'উত্তর আনতে সময় বেশি লেগেছে। আবার চেষ্টা করুন। (GROQ_TIMEOUT)';
+    case 'GROQ_UNAVAILABLE':
+      return 'Groq AI সার্ভার সাময়িকভাবে অনুপলব্ধ। কিছুক্ষণ পর আবার চেষ্টা করুন। (GROQ_UNAVAILABLE)';
+    case 'EMPTY_AI_RESPONSE':
+      return 'AI থেকে খালি উত্তর পাওয়া গেছে। দয়া করে আবার চেষ্টা করুন। (EMPTY_AI_RESPONSE)';
+    default:
+      return `AI Assistant থেকে উত্তর আনা যায়নি। দয়া করে আবার চেষ্টা করুন। (${errorCode || 'GROQ_ERROR'})`;
+  }
 }
 
 // ---- Isolated Chat History Persistence ----
@@ -1201,6 +1238,12 @@ export async function runSaaSAssistantChat(params: {
   } else {
     const client = createGroqClient(aiSettings);
     if (!client) {
+      logGroqError('saas_assistant', {
+        outcome: 'groq_key_missing',
+        tenantId: tid,
+        model,
+        latencyMs: Date.now() - startMs,
+      });
       return {
         ok: false,
         replyText: '',
@@ -1211,7 +1254,7 @@ export async function runSaaSAssistantChat(params: {
         requestId: '',
         latencyMs: Date.now() - startMs,
         errorCode: 'GROQ_KEY_MISSING',
-        errorMessage: 'GROQ_API_KEY কনফিগার করা নেই। সুপার অ্যাডমিন Settings থেকে Groq API Key সেট করুন।',
+        errorMessage: mapAssistantErrorToBengali('GROQ_KEY_MISSING', model),
         ticketCreated: null,
       };
     }
@@ -1247,49 +1290,83 @@ export async function runSaaSAssistantChat(params: {
   let capturedTicket: SupportRequestTicket | null = null;
   const maxRetries = Math.min(3, Math.max(0, aiSettings.maxRetries ?? 2));
   const timeout = Math.min(60_000, Math.max(3_000, aiSettings.timeoutMs ?? 20_000));
-  const maxTokens = Math.min(2048, Math.max(1024, aiSettings.maxOutputTokens ?? 1024));
+  const maxTokens = resolveGroqMaxTokens(model, aiSettings.maxOutputTokens, 1024);
   const temperature = typeof aiSettings.temperature === 'number' ? aiSettings.temperature : 0.4;
+  const reasoningParams = getGroqReasoningParams(model);
+
+  const invokeCreate = async (reqBody: Record<string, unknown>) =>
+    callGroqWithBackoff(
+      async () => {
+        try {
+          return await callCreate(reqBody, { timeout, maxRetries: 0 });
+        } catch (err) {
+          if (isUnsupportedReasoningEffortError(err) && 'reasoning_effort' in reqBody) {
+            const { reasoning_effort: _ignored, ...rest } = reqBody;
+            return await callCreate(rest, { timeout, maxRetries: 0 });
+          }
+          throw err;
+        }
+      },
+      { maxRetries }
+    );
 
   const finalizeAssistantSuccess = async (replyText: string): Promise<AssistantReplyResult> => {
     const userMs = Date.parse(userMsgTimestamp) || Date.now();
     const assistantTimestamp = new Date(Math.max(Date.now(), userMs + 1)).toISOString();
 
-    await saveAssistantMessage(params.ctx, {
-      tenantId: tid,
-      role: 'user',
-      text: cleanMsg,
-      createdAt: userMsgTimestamp,
-    });
-    await saveAssistantMessage(params.ctx, {
-      tenantId: tid,
-      role: 'assistant',
-      text: replyText,
-      toolsUsed,
-      createdAt: assistantTimestamp,
-    });
+    // Never let Firestore/local-FS persistence or billing log errors mask a successful real Groq reply.
+    try {
+      await saveAssistantMessage(params.ctx, {
+        tenantId: tid,
+        role: 'user',
+        text: cleanMsg,
+        createdAt: userMsgTimestamp,
+      });
+      await saveAssistantMessage(params.ctx, {
+        tenantId: tid,
+        role: 'assistant',
+        text: replyText,
+        toolsUsed,
+        createdAt: assistantTimestamp,
+      });
+    } catch (persistErr) {
+      logGroqError('saas_assistant_persist', {
+        tenantId: tid,
+        requestId: lastRequestId,
+        errorMessage: sanitizeGroqErrorMessage(persistErr),
+      });
+    }
 
     // Deduct configured credits for AI Assistant only after successful non-empty Groq reply
     let creditsCharged = 0;
     let billingTxId = '';
     if (assistantRule.enabled && !assistantUnlimited && params.ctx) {
-      const charge = calculateTokenCreditCharge(assistantRule, usage);
-      if (charge > 0) {
-        const idempotencyKey = lastRequestId
-          ? `assistant:${tid}:${lastRequestId}`
-          : `assistant:${tid}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
-        const dedRes = await deductCreditForAIReply(params.ctx, {
-          tenantId: tid,
-          idempotencyKey,
-          referenceId: lastRequestId || 'saas_assistant',
-          description: `AI Assistant ব্যবহার (${charge} ক্রেডিট)`,
-          amount: charge,
-          type: 'ai_usage',
-          skipIfUnlimited: true,
-        });
-        if (dedRes.ok && dedRes.code === 'ok') {
-          creditsCharged = charge;
-          billingTxId = dedRes.transactionId;
+      try {
+        const charge = calculateTokenCreditCharge(assistantRule, usage);
+        if (charge > 0) {
+          const idempotencyKey = lastRequestId
+            ? `assistant:${tid}:${lastRequestId}`
+            : `assistant:${tid}:${Date.now()}:${crypto.randomBytes(4).toString('hex')}`;
+          const dedRes = await deductCreditForAIReply(params.ctx, {
+            tenantId: tid,
+            idempotencyKey,
+            referenceId: lastRequestId || 'saas_assistant',
+            description: `AI Assistant ব্যবহার (${charge} ক্রেডিট)`,
+            amount: charge,
+            type: 'ai_usage',
+            skipIfUnlimited: true,
+          });
+          if (dedRes.ok && dedRes.code === 'ok') {
+            creditsCharged = charge;
+            billingTxId = dedRes.transactionId;
+          }
         }
+      } catch (creditErr) {
+        logGroqError('saas_assistant_billing', {
+          tenantId: tid,
+          requestId: lastRequestId,
+          errorMessage: sanitizeGroqErrorMessage(creditErr),
+        });
       }
     }
 
@@ -1305,7 +1382,7 @@ export async function runSaaSAssistantChat(params: {
       toolsUsed,
       creditsCharged,
       billingTxId,
-    });
+    }).catch(() => {});
 
     return {
       ok: true,
@@ -1325,61 +1402,136 @@ export async function runSaaSAssistantChat(params: {
     };
   };
 
+  let currentRound = 0;
+  let lastFinishReason = '';
+
   try {
     for (let round = 0; round < 5; round++) {
-      // If we are on a post-tool final response turn and SSE streaming was requested, stream real Groq tokens!
-      if (params.onDelta && round > 0 && !params.chatCompletionsCreateOverride) {
-        const streamed = await streamGroqChatCompletion({
-          body: {
-            model,
-            messages,
-            max_tokens: maxTokens,
-            temperature,
-          },
-          settings: aiSettings,
-          onDelta: params.onDelta,
-        });
-        if (streamed.requestId) lastRequestId = streamed.requestId;
-        addUsage(usage, {
-          prompt_tokens: streamed.usage.inputTokens,
-          completion_tokens: streamed.usage.outputTokens,
-          total_tokens: streamed.usage.totalTokens,
-        });
-        const finalReply = streamed.text.slice(0, 3500);
-        if (!finalReply) {
-          throw Object.assign(new Error('Empty response after streaming'), {
-            code: 'EMPTY_AI_RESPONSE',
-          });
-        }
-        return await finalizeAssistantSuccess(finalReply);
-      }
+      currentRound = round;
 
-      const response = await callGroqWithBackoff(
-        () =>
-          callCreate(
-            {
+      // On post-tool final response turns when SSE streaming is requested, ALWAYS include `tools` + `tool_choice: 'none'`
+      // so Groq accepts prior `assistant.tool_calls` and `role: 'tool'` messages cleanly and streams the final answer.
+      if (params.onDelta && round > 0 && !params.chatCompletionsCreateOverride) {
+        let emittedAnyDelta = false;
+        try {
+          const streamed = await streamGroqChatCompletion({
+            body: {
               model,
               messages,
               tools: AGENT2_TOOLS,
-              tool_choice: 'auto',
+              tool_choice: 'none',
               max_tokens: maxTokens,
               temperature,
+              ...reasoningParams,
             },
-            { timeout, maxRetries: 0 }
-          ),
-        { maxRetries }
-      );
+            settings: aiSettings,
+            onDelta: (chunk) => {
+              emittedAnyDelta = true;
+              params.onDelta?.(chunk);
+            },
+          });
+          if (streamed.requestId) lastRequestId = streamed.requestId;
+          if (streamed.finishReason) lastFinishReason = streamed.finishReason;
+          addUsage(usage, {
+            prompt_tokens: streamed.usage.inputTokens,
+            completion_tokens: streamed.usage.outputTokens,
+            total_tokens: streamed.usage.totalTokens,
+          });
+          const finalReply = streamed.text.slice(0, 3500);
+          if (finalReply) {
+            return await finalizeAssistantSuccess(finalReply);
+          }
+          logGroqError('saas_assistant', {
+            outcome: 'empty_stream_after_tools_fallback',
+            tenantId: tid,
+            model,
+            requestId: lastRequestId,
+            round,
+            finishReason: lastFinishReason || 'unknown',
+            outputTokens: usage.outputTokens,
+            maxTokens,
+            toolsUsed,
+          });
+        } catch (streamErr) {
+          if (emittedAnyDelta) throw streamErr;
+          logGroqError('saas_assistant', {
+            outcome: 'stream_after_tools_fallback',
+            tenantId: tid,
+            model,
+            round,
+            httpStatus: extractGroqHttpStatus(streamErr),
+            errorCode: mapGroqError(streamErr),
+            errorMessage: sanitizeGroqErrorMessage(streamErr),
+            toolsUsed,
+          });
+        }
+      }
 
+      const effectiveToolChoice = round > 0 && params.onDelta && !params.chatCompletionsCreateOverride ? 'none' : 'auto';
+      const primaryBody: Record<string, unknown> = {
+        model,
+        messages,
+        tools: AGENT2_TOOLS,
+        tool_choice: effectiveToolChoice,
+        max_tokens: maxTokens,
+        temperature,
+        ...reasoningParams,
+      };
+
+      let response = await invokeCreate(primaryBody);
       if (response.id) lastRequestId = String(response.id);
       addUsage(usage, response.usage);
 
-      const msg = response.choices?.[0]?.message;
-      const toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+      let msg = response.choices?.[0]?.message;
+      let finishReason = String(response.choices?.[0]?.finish_reason || '');
+      if (finishReason) lastFinishReason = finishReason;
+      let toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+
+      // Reasoning models (e.g. openai/gpt-oss-120b) may spend the whole budget on reasoning tokens;
+      // if finish_reason === 'length' with empty content, retry once with max headroom (4096 tokens).
+      if (
+        toolCalls.length === 0 &&
+        !String(msg?.content || '').trim() &&
+        finishReason === 'length' &&
+        maxTokens < 4096
+      ) {
+        logGroqError('saas_assistant', {
+          outcome: 'length_empty_retry',
+          tenantId: tid,
+          model,
+          requestId: lastRequestId,
+          round,
+          previousMaxTokens: maxTokens,
+          retryMaxTokens: 4096,
+        });
+        response = await invokeCreate({
+          ...primaryBody,
+          max_tokens: 4096,
+        });
+        if (response.id) lastRequestId = String(response.id);
+        addUsage(usage, response.usage);
+        msg = response.choices?.[0]?.message;
+        finishReason = String(response.choices?.[0]?.finish_reason || '');
+        if (finishReason) lastFinishReason = finishReason;
+        toolCalls = Array.isArray(msg?.tool_calls) ? msg.tool_calls : [];
+      }
 
       if (toolCalls.length === 0) {
         const replyText = String(msg?.content || '').trim().slice(0, 3500);
         if (!replyText) {
           const latencyMs = Date.now() - startMs;
+          logGroqError('saas_assistant', {
+            outcome: 'empty_ai_response',
+            tenantId: tid,
+            model,
+            requestId: lastRequestId,
+            round,
+            finishReason: finishReason || 'unknown',
+            outputTokens: usage.outputTokens,
+            maxTokens,
+            toolsUsed,
+            latencyMs,
+          });
           await recordAssistantUsageEntry(params.ctx, {
             tenantId: tid,
             model,
@@ -1388,9 +1540,9 @@ export async function runSaaSAssistantChat(params: {
             latencyMs,
             ok: false,
             errorCode: 'EMPTY_AI_RESPONSE',
-            errorMessage: 'Groq returned empty assistant response.',
+            errorMessage: `Groq returned empty assistant response (finish_reason=${finishReason || 'unknown'}).`,
             toolsUsed,
-          });
+          }).catch(() => {});
           return {
             ok: false,
             replyText: '',
@@ -1401,7 +1553,7 @@ export async function runSaaSAssistantChat(params: {
             requestId: lastRequestId,
             latencyMs,
             errorCode: 'EMPTY_AI_RESPONSE',
-            errorMessage: 'AI থেকে উত্তর পাওয়া যায়নি। দয়া করে আবার চেষ্টা করুন।',
+            errorMessage: mapAssistantErrorToBengali('EMPTY_AI_RESPONSE', model),
             ticketCreated: capturedTicket,
           };
         }
@@ -1445,6 +1597,15 @@ export async function runSaaSAssistantChat(params: {
     }
 
     const latencyMs = Date.now() - startMs;
+    logGroqError('saas_assistant', {
+      outcome: 'max_tool_rounds',
+      tenantId: tid,
+      model,
+      requestId: lastRequestId,
+      round: currentRound,
+      toolsUsed,
+      latencyMs,
+    });
     await recordAssistantUsageEntry(params.ctx, {
       tenantId: tid,
       model,
@@ -1455,7 +1616,7 @@ export async function runSaaSAssistantChat(params: {
       errorCode: 'GROQ_MAX_TOOL_ROUNDS',
       errorMessage: 'Assistant exceeded max tool rounds.',
       toolsUsed,
-    });
+    }).catch(() => {});
     return {
       ok: false,
       replyText: '',
@@ -1474,8 +1635,23 @@ export async function runSaaSAssistantChat(params: {
       err && typeof err === 'object' && 'code' in err && String((err as { code?: unknown }).code) === 'EMPTY_AI_RESPONSE'
         ? 'EMPTY_AI_RESPONSE'
         : mapGroqError(err);
+    const httpStatus = extractGroqHttpStatus(err);
     const sanitizedErr = sanitizeGroqErrorMessage(err);
     const latencyMs = Date.now() - startMs;
+
+    logGroqError('saas_assistant', {
+      outcome: 'error',
+      tenantId: tid,
+      model,
+      requestId: lastRequestId,
+      round: currentRound,
+      errorCode,
+      httpStatus,
+      finishReason: lastFinishReason || undefined,
+      toolsUsed,
+      latencyMs,
+      errorMessage: sanitizedErr,
+    });
 
     await recordAssistantUsageEntry(params.ctx, {
       tenantId: tid,
@@ -1487,7 +1663,7 @@ export async function runSaaSAssistantChat(params: {
       errorCode,
       errorMessage: sanitizedErr,
       toolsUsed,
-    });
+    }).catch(() => {});
 
     return {
       ok: false,
@@ -1499,14 +1675,7 @@ export async function runSaaSAssistantChat(params: {
       requestId: lastRequestId,
       latencyMs,
       errorCode,
-      errorMessage:
-        errorCode === 'GROQ_RATE_LIMIT'
-          ? 'Groq API-তে এই মুহূর্তে অনেক অনুরোধ যাচ্ছে। কিছুক্ষণ পর আবার চেষ্টা করুন।'
-          : errorCode === 'GROQ_TIMEOUT'
-          ? 'উত্তর আনতে সময় বেশি লেগেছে। আবার চেষ্টা করুন।'
-          : errorCode === 'GROQ_KEY_MISSING'
-          ? 'GROQ_API_KEY কনফিগার করা নেই।'
-          : 'AI Assistant থেকে উত্তর আনা যায়নি। দয়া করে আবার চেষ্টা করুন।',
+      errorMessage: mapAssistantErrorToBengali(errorCode, model),
       ticketCreated: capturedTicket,
     };
   }

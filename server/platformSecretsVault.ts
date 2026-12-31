@@ -282,7 +282,8 @@ function readEnvForPlatformKey(key: PlatformCredentialKey): string {
   if (key === 'META_VERIFY_TOKEN') {
     return getMetaVerifyTokenEnv();
   }
-  return (process.env[key] || '').trim();
+  const raw = (process.env[key] || '').trim();
+  return raw.replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
 }
 
 export function getPlatformCredential(key: PlatformCredentialKey): string {

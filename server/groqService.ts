@@ -158,8 +158,68 @@ export function getConfiguredGroqModel(settings?: Partial<AIProviderSettings>): 
   return resolveEnvGroqModel();
 }
 
+export function sanitizeGroqApiKey(raw: string | undefined | null): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^(["'])([\s\S]*)\1$/, '$2')
+    .trim();
+}
+
+export function isGroqReasoningModel(model: string): boolean {
+  return /(?:^|\/)(?:openai\/)?gpt-oss|qwen3|deepseek-r1|reasoning/i.test(model);
+}
+
+export function resolveGroqMaxTokens(
+  model: string,
+  configuredMax?: number | null,
+  floor = 1024
+): number {
+  const num = Number(configuredMax);
+  const base = Number.isFinite(num) && num > 0 ? Math.max(floor, Math.round(num)) : floor;
+  if (isGroqReasoningModel(model)) {
+    return Math.min(4096, Math.max(2048, base));
+  }
+  return Math.min(4096, base);
+}
+
+export function getGroqReasoningParams(model: string): Record<string, unknown> {
+  if (/(?:^|\/)gpt-oss-/i.test(model)) {
+    return { reasoning_effort: 'low' };
+  }
+  return {};
+}
+
+export function isUnsupportedReasoningEffortError(err: unknown): boolean {
+  const status = extractGroqHttpStatus(err);
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return status === 400 && /reasoning_effort|unknown parameter|unrecognized/i.test(msg);
+}
+
+export function extractGroqHttpStatus(err: unknown): number | null {
+  if (err && typeof err === 'object' && 'status' in err) {
+    const n = Number((err as { status?: unknown }).status);
+    if (Number.isFinite(n) && n >= 100 && n <= 599) return n;
+  }
+  return null;
+}
+
+export function logGroqError(scope: string, fields: Record<string, unknown>): void {
+  const safeFields: Record<string, unknown> = {
+    scope,
+    ts: new Date().toISOString(),
+  };
+  for (const [k, v] of Object.entries(fields)) {
+    if (typeof v === 'string') {
+      safeFields[k] = v.replace(/(gsk_|sk-|AIza)[a-zA-Z0-9_-]{6,}/g, '[REDACTED]');
+    } else {
+      safeFields[k] = v;
+    }
+  }
+  console.error(JSON.stringify(safeFields));
+}
+
 export function createGroqClient(settings?: Partial<AIProviderSettings>, apiKeyOverride?: string): OpenAI | null {
-  const apiKey = (apiKeyOverride ?? getPlatformCredential('GROQ_API_KEY')).trim();
+  const apiKey = sanitizeGroqApiKey(apiKeyOverride ?? getPlatformCredential('GROQ_API_KEY'));
   if (!apiKey) return null;
   // Pass maxRetries: 0 to the SDK so our explicit controlled retry/backoff wrapper manages retries cleanly.
   return new OpenAI({
@@ -273,6 +333,8 @@ export async function streamGroqChatCompletion(params: {
   text: string;
   requestId: string;
   usage: AITokenUsage;
+  finishReason: string;
+  hasToolCalls: boolean;
 }> {
   const client = createGroqClient(params.settings);
   if (!client) {
@@ -281,39 +343,67 @@ export async function streamGroqChatCompletion(params: {
   const timeout = Math.min(60_000, Math.max(3_000, params.settings?.timeoutMs ?? 20_000));
   const maxRetries = Math.min(3, Math.max(0, params.settings?.maxRetries ?? 2));
 
-  const openStream = (includeUsage: boolean) =>
+  const openStream = (reqBody: Record<string, unknown>, includeUsage: boolean) =>
     callGroqWithBackoff(
       async () =>
         (await client.chat.completions.create(
           {
-            ...(params.body as Record<string, unknown>),
+            ...reqBody,
             stream: true,
             ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
           } as unknown as Parameters<OpenAI['chat']['completions']['create']>[0],
           { timeout, maxRetries: 0 }
         )) as unknown as AsyncIterable<{
           id?: string;
-          choices?: Array<{ delta?: { content?: string | null } }>;
+          choices?: Array<{
+            finish_reason?: string | null;
+            delta?: {
+              content?: string | null;
+              tool_calls?: Array<unknown>;
+            };
+          }>;
           usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
         }>,
       { maxRetries }
     );
 
+  let effectiveBody: Record<string, unknown> = { ...params.body };
+  let includeUsage = true;
   let stream: AsyncIterable<{
     id?: string;
-    choices?: Array<{ delta?: { content?: string | null } }>;
+    choices?: Array<{
+      finish_reason?: string | null;
+      delta?: {
+        content?: string | null;
+        tool_calls?: Array<unknown>;
+      };
+    }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   }>;
+
   try {
-    stream = await openStream(true);
+    stream = await openStream(effectiveBody, includeUsage);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const status =
-      err && typeof err === 'object' && 'status' in err
-        ? Number((err as { status?: unknown }).status)
-        : NaN;
-    if (status === 400 && /stream_options|include_usage|unknown|unsupported/i.test(msg)) {
-      stream = await openStream(false);
+    const status = extractGroqHttpStatus(err);
+    if (status === 400 && isUnsupportedReasoningEffortError(err) && 'reasoning_effort' in effectiveBody) {
+      const { reasoning_effort: _ignored, ...rest } = effectiveBody;
+      effectiveBody = rest;
+      try {
+        stream = await openStream(effectiveBody, includeUsage);
+      } catch (err2) {
+        const msg2 = err2 instanceof Error ? err2.message : String(err2);
+        const status2 = extractGroqHttpStatus(err2);
+        if (status2 === 400 && /stream_options|include_usage|unknown|unsupported/i.test(msg2)) {
+          includeUsage = false;
+          stream = await openStream(effectiveBody, includeUsage);
+        } else {
+          throw err2;
+        }
+      }
+    } else if (status === 400 && /stream_options|include_usage|unknown|unsupported/i.test(msg)) {
+      includeUsage = false;
+      stream = await openStream(effectiveBody, includeUsage);
     } else {
       throw err;
     }
@@ -321,11 +411,18 @@ export async function streamGroqChatCompletion(params: {
 
   let fullText = '';
   let requestId = '';
+  let finishReason = '';
+  let hasToolCalls = false;
   const usage: AITokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
   for await (const chunk of stream) {
     if (chunk.id) requestId = String(chunk.id);
-    const delta = chunk.choices?.[0]?.delta?.content;
+    const choice = chunk.choices?.[0];
+    if (choice?.finish_reason) finishReason = String(choice.finish_reason);
+    if (Array.isArray(choice?.delta?.tool_calls) && choice.delta.tool_calls.length > 0) {
+      hasToolCalls = true;
+    }
+    const delta = choice?.delta?.content;
     if (typeof delta === 'string' && delta.length > 0) {
       fullText += delta;
       params.onDelta(delta);
@@ -335,7 +432,7 @@ export async function streamGroqChatCompletion(params: {
     }
   }
 
-  return { text: fullText.trim(), requestId, usage };
+  return { text: fullText.trim(), requestId, usage, finishReason, hasToolCalls };
 }
 
 function parseJsonSafe(raw: string): Record<string, unknown> {
@@ -427,18 +524,41 @@ export async function testGroqConnection(
     }
 
     if (options?.probeCompletion) {
-      const resp = await client.chat.completions.create(
-        {
-          model,
-          messages: [{ role: 'user', content: 'Reply with the single word: OK' }],
-          max_tokens: 256,
-          temperature: 0,
-        },
-        { timeout: 12_000, maxRetries: 0 }
-      );
+      const probeMaxTokens = isGroqReasoningModel(model) ? 1024 : 256;
+      const probeBody: Record<string, unknown> = {
+        model,
+        messages: [{ role: 'user', content: 'Reply with the single word: OK' }],
+        max_tokens: probeMaxTokens,
+        temperature: 0,
+        stream: false,
+        ...getGroqReasoningParams(model),
+      };
+      let resp: OpenAI.Chat.Completions.ChatCompletion;
+      try {
+        resp = (await client.chat.completions.create(
+          probeBody as unknown as Parameters<OpenAI['chat']['completions']['create']>[0],
+          { timeout: 12_000, maxRetries: 0 }
+        )) as OpenAI.Chat.Completions.ChatCompletion;
+      } catch (probeErr) {
+        if (isUnsupportedReasoningEffortError(probeErr) && 'reasoning_effort' in probeBody) {
+          const { reasoning_effort: _ignored, ...rest } = probeBody;
+          resp = (await client.chat.completions.create(
+            rest as unknown as Parameters<OpenAI['chat']['completions']['create']>[0],
+            { timeout: 12_000, maxRetries: 0 }
+          )) as OpenAI.Chat.Completions.ChatCompletion;
+        } else {
+          throw probeErr;
+        }
+      }
       const reply = String(resp.choices?.[0]?.message?.content || '').trim();
       const finishReason = String(resp.choices?.[0]?.finish_reason || '');
       if (!reply) {
+        logGroqError('groq_test_probe', {
+          outcome: 'empty_ai_response',
+          model,
+          finishReason: finishReason || 'unknown',
+          maxTokens: probeMaxTokens,
+        });
         return {
           ok: false,
           model,
@@ -460,12 +580,19 @@ export async function testGroqConnection(
     };
   } catch (err) {
     const code = mapGroqError(err);
+    const errorMessage = sanitizeGroqErrorMessage(err) || 'Groq সংযোগ ব্যর্থ হয়েছে।';
+    logGroqError('groq_test_probe', {
+      errorCode: code,
+      httpStatus: extractGroqHttpStatus(err),
+      model,
+      errorMessage,
+    });
     return {
       ok: false,
       model,
       probeLatencyMs: Date.now() - startedMs,
       errorCode: code,
-      errorMessage: sanitizeGroqErrorMessage(err) || 'Groq সংযোগ ব্যর্থ হয়েছে।',
+      errorMessage,
     };
   }
 }
@@ -486,7 +613,7 @@ export async function generateGroqMessengerReply(params: {
   let lastRequestId = '';
 
   // Ensure reasoning models have sufficient output budget for both reasoning + tool calls / Bengali reply
-  const maxTokens = Math.min(4096, Math.max(1024, params.settings?.maxOutputTokens ?? 1024));
+  const maxTokens = resolveGroqMaxTokens(model, params.settings?.maxOutputTokens, 1024);
   const timeout = Math.min(60_000, Math.max(3_000, params.settings?.timeoutMs ?? 20_000));
   const maxRetries = Math.min(3, Math.max(0, params.settings?.maxRetries ?? 2));
   const temp =
@@ -596,10 +723,21 @@ export async function generateGroqMessengerReply(params: {
         tool_choice: 'auto',
         max_tokens: maxTokens,
         temperature: temp,
+        ...getGroqReasoningParams(model),
       };
 
       const response = await callGroqWithBackoff(
-        () => callCreate(reqBody, { timeout, maxRetries: 0 }),
+        async () => {
+          try {
+            return await callCreate(reqBody, { timeout, maxRetries: 0 });
+          } catch (err) {
+            if (isUnsupportedReasoningEffortError(err) && 'reasoning_effort' in reqBody) {
+              const { reasoning_effort: _ignored, ...rest } = reqBody;
+              return await callCreate(rest, { timeout, maxRetries: 0 });
+            }
+            throw err;
+          }
+        },
         { maxRetries }
       );
       if (response.id) lastRequestId = String(response.id);
@@ -770,14 +908,23 @@ export async function generateGroqMessengerReply(params: {
       latencyMs: Date.now() - startMs,
     };
   } catch (err) {
+    const errorCode = mapGroqError(err);
+    const errorMessage = sanitizeGroqErrorMessage(err);
+    logGroqError('groq_messenger', {
+      errorCode,
+      httpStatus: extractGroqHttpStatus(err),
+      model,
+      errorMessage,
+      latencyMs: Date.now() - startMs,
+    });
     return {
       ok: false,
       provider: 'groq',
       replyText: '',
       orderResult: null,
       humanTransfer: capturedTransfer,
-      errorCode: mapGroqError(err),
-      errorMessage: sanitizeGroqErrorMessage(err),
+      errorCode,
+      errorMessage,
       model,
       requestId: lastRequestId,
       usage,
@@ -837,24 +984,36 @@ export async function generateGroqCommentReply(params: {
 
   try {
     const maxRetries = Math.min(3, Math.max(0, params.settings?.maxRetries ?? 2));
+    const maxTokens = resolveGroqMaxTokens(model, params.settings?.maxOutputTokens, 800);
+    const reqBody: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: 'system', content: instructions },
+        { role: 'user', content: userPrompt },
+      ],
+      max_tokens: maxTokens,
+      temperature: typeof params.settings?.temperature === 'number' ? params.settings.temperature : 0.5,
+      response_format: { type: 'json_object' },
+      ...getGroqReasoningParams(model),
+    };
     const response = await callGroqWithBackoff(
-      () =>
-        callCreate(
-          {
-            model,
-            messages: [
-              { role: 'system', content: instructions },
-              { role: 'user', content: userPrompt },
-            ],
-            max_tokens: Math.min(1600, Math.max(800, params.settings?.maxOutputTokens ?? 800)),
-            temperature: typeof params.settings?.temperature === 'number' ? params.settings.temperature : 0.5,
-            response_format: { type: 'json_object' },
-          },
-          {
+      async () => {
+        try {
+          return await callCreate(reqBody, {
             timeout: params.settings?.timeoutMs ?? 20_000,
             maxRetries: 0,
+          });
+        } catch (err) {
+          if (isUnsupportedReasoningEffortError(err) && 'reasoning_effort' in reqBody) {
+            const { reasoning_effort: _ignored, ...rest } = reqBody;
+            return await callCreate(rest, {
+              timeout: params.settings?.timeoutMs ?? 20_000,
+              maxRetries: 0,
+            });
           }
-        ),
+          throw err;
+        }
+      },
       { maxRetries }
     );
 
@@ -864,6 +1023,12 @@ export async function generateGroqCommentReply(params: {
     const publicReply = typeof parsed.publicReply === 'string' ? parsed.publicReply.trim().slice(0, 220) : '';
     const privateReply = typeof parsed.privateReply === 'string' ? parsed.privateReply.trim().slice(0, 700) : '';
     if (!publicReply && !privateReply) {
+      logGroqError('groq_comment', {
+        outcome: 'empty_ai_response',
+        model,
+        finishReason: String(response.choices?.[0]?.finish_reason || 'unknown'),
+        maxTokens,
+      });
       return {
         ok: false,
         provider: 'groq',
@@ -890,13 +1055,22 @@ export async function generateGroqCommentReply(params: {
       latencyMs: Date.now() - startMs,
     };
   } catch (err) {
+    const errorCode = mapGroqError(err);
+    const errorMessage = sanitizeGroqErrorMessage(err);
+    logGroqError('groq_comment', {
+      errorCode,
+      httpStatus: extractGroqHttpStatus(err),
+      model,
+      errorMessage,
+      latencyMs: Date.now() - startMs,
+    });
     return {
       ok: false,
       provider: 'groq',
       publicReply: '',
       privateReply: '',
-      errorCode: mapGroqError(err),
-      errorMessage: sanitizeGroqErrorMessage(err),
+      errorCode,
+      errorMessage,
       model,
       requestId: '',
       usage,
@@ -965,21 +1139,33 @@ export async function generateGroqDashboardReply(params: {
 
   try {
     const maxRetries = Math.min(3, Math.max(0, params.settings?.maxRetries ?? 2));
+    const maxTokens = resolveGroqMaxTokens(model, params.settings?.maxOutputTokens, 1024);
+    const reqBody: Record<string, unknown> = {
+      model,
+      messages: conversationMessages,
+      max_tokens: maxTokens,
+      temperature: typeof params.settings?.temperature === 'number' ? params.settings.temperature : 0.6,
+      response_format: { type: 'json_object' },
+      ...getGroqReasoningParams(model),
+    };
     const response = await callGroqWithBackoff(
-      () =>
-        callCreate(
-          {
-            model,
-            messages: conversationMessages,
-            max_tokens: Math.min(2048, Math.max(1024, params.settings?.maxOutputTokens ?? 1024)),
-            temperature: typeof params.settings?.temperature === 'number' ? params.settings.temperature : 0.6,
-            response_format: { type: 'json_object' },
-          },
-          {
+      async () => {
+        try {
+          return await callCreate(reqBody, {
             timeout: params.settings?.timeoutMs ?? 20_000,
             maxRetries: 0,
+          });
+        } catch (err) {
+          if (isUnsupportedReasoningEffortError(err) && 'reasoning_effort' in reqBody) {
+            const { reasoning_effort: _ignored, ...rest } = reqBody;
+            return await callCreate(rest, {
+              timeout: params.settings?.timeoutMs ?? 20_000,
+              maxRetries: 0,
+            });
           }
-        ),
+          throw err;
+        }
+      },
       { maxRetries }
     );
 
@@ -988,6 +1174,12 @@ export async function generateGroqDashboardReply(params: {
     const parsed = parseJsonSafe(raw);
     const reply = typeof parsed.reply === 'string' ? parsed.reply.trim() : '';
     if (!reply) {
+      logGroqError('groq_dashboard', {
+        outcome: 'empty_ai_response',
+        model,
+        finishReason: String(response.choices?.[0]?.finish_reason || 'unknown'),
+        maxTokens,
+      });
       return {
         ok: false,
         provider: 'groq',
@@ -1034,6 +1226,15 @@ export async function generateGroqDashboardReply(params: {
       latencyMs: Date.now() - startMs,
     };
   } catch (err) {
+    const errorCode = mapGroqError(err);
+    const errorMessage = sanitizeGroqErrorMessage(err);
+    logGroqError('groq_dashboard', {
+      errorCode,
+      httpStatus: extractGroqHttpStatus(err),
+      model,
+      errorMessage,
+      latencyMs: Date.now() - startMs,
+    });
     return {
       ok: false,
       provider: 'groq',
@@ -1042,8 +1243,8 @@ export async function generateGroqDashboardReply(params: {
       takeoverReason: '',
       hasOrderDetails: false,
       extractedOrder: null,
-      errorCode: mapGroqError(err),
-      errorMessage: sanitizeGroqErrorMessage(err),
+      errorCode,
+      errorMessage,
       model,
       requestId: '',
       usage,
@@ -1093,36 +1294,48 @@ export async function ingestGroqKnowledge(params: {
 
   try {
     const maxRetries = Math.min(3, Math.max(0, params.settings?.maxRetries ?? 2));
+    const maxTokens = resolveGroqMaxTokens(model, params.settings?.maxOutputTokens, 1200);
+    const reqBody: Record<string, unknown> = {
+      model,
+      messages: [
+        {
+          role: 'system',
+          content:
+            'You are the AI Setup Trainer for SalesPilot AI (a Bangladeshi F-commerce SaaS). ' +
+            'Analyze the merchant training note and classify which Knowledge Base section it belongs to: ' +
+            '"returnPolicy", "deliveryPolicy", "paymentMethods", "businessInfo", "faq", or "general". ' +
+            'Write a clear, warm confirmation in natural Bengali explaining what was saved and how the AI will use it with customers. ' +
+            'If category is "faq", generate a crisp faqQuestion and faqAnswer in Bengali. ' +
+            'Output ONLY valid JSON: {"confirmation": string, "category": string, "extractedValue": string, "faqQuestion": string, "faqAnswer": string}.',
+        },
+        {
+          role: 'user',
+          content: `Business: ${sanitizeCustomerUntrustedText(params.businessName, 160)}\nMerchant training note:\n${sanitizeCustomerUntrustedText(params.instruction, 1500)}`,
+        },
+      ],
+      max_tokens: maxTokens,
+      temperature: 0.3,
+      response_format: { type: 'json_object' },
+      ...getGroqReasoningParams(model),
+    };
     const response = await callGroqWithBackoff(
-      () =>
-        callCreate(
-          {
-            model,
-            messages: [
-              {
-                role: 'system',
-                content:
-                  'You are the AI Setup Trainer for SalesPilot AI (a Bangladeshi F-commerce SaaS). ' +
-                  'Analyze the merchant training note and classify which Knowledge Base section it belongs to: ' +
-                  '"returnPolicy", "deliveryPolicy", "paymentMethods", "businessInfo", "faq", or "general". ' +
-                  'Write a clear, warm confirmation in natural Bengali explaining what was saved and how the AI will use it with customers. ' +
-                  'If category is "faq", generate a crisp faqQuestion and faqAnswer in Bengali. ' +
-                  'Output ONLY valid JSON: {"confirmation": string, "category": string, "extractedValue": string, "faqQuestion": string, "faqAnswer": string}.',
-              },
-              {
-                role: 'user',
-                content: `Business: ${sanitizeCustomerUntrustedText(params.businessName, 160)}\nMerchant training note:\n${sanitizeCustomerUntrustedText(params.instruction, 1500)}`,
-              },
-            ],
-            max_tokens: 1200,
-            temperature: 0.3,
-            response_format: { type: 'json_object' },
-          },
-          {
+      async () => {
+        try {
+          return await callCreate(reqBody, {
             timeout: params.settings?.timeoutMs ?? 20_000,
             maxRetries: 0,
+          });
+        } catch (err) {
+          if (isUnsupportedReasoningEffortError(err) && 'reasoning_effort' in reqBody) {
+            const { reasoning_effort: _ignored, ...rest } = reqBody;
+            return await callCreate(rest, {
+              timeout: params.settings?.timeoutMs ?? 20_000,
+              maxRetries: 0,
+            });
           }
-        ),
+          throw err;
+        }
+      },
       { maxRetries }
     );
 

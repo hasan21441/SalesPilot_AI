@@ -3134,72 +3134,139 @@ export async function createApp() {
         }
       };
 
+      try {
+        const result = await runSaaSAssistantChat({
+          ctx,
+          tenantId: tenantRes.tenantId,
+          businessName,
+          userEmail: authUser.email,
+          message,
+          onDelta: (delta) => writeEvent('delta', { delta }),
+        });
+
+        if (!result.ok) {
+          console.error(
+            JSON.stringify({
+              scope: 'api_assistant_chat',
+              mode: 'sse',
+              tenantId: tenantRes.tenantId,
+              model: result.model,
+              requestId: result.requestId,
+              errorCode: result.errorCode,
+              latencyMs: result.latencyMs,
+            })
+          );
+          writeEvent('error', {
+            error: result.errorMessage || mapAIErrorToBengali(result.errorCode),
+            errorCode: result.errorCode,
+            quota: result.quota,
+          });
+        } else {
+          writeEvent('done', {
+            ok: true,
+            replyText: result.replyText,
+            toolsUsed: result.toolsUsed,
+            quota: result.quota,
+            model: result.model,
+            requestId: result.requestId,
+            latencyMs: result.latencyMs,
+            ticketCreated: result.ticketCreated ?? null,
+          });
+        }
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            scope: 'api_assistant_chat',
+            mode: 'sse',
+            tenantId: tenantRes.tenantId,
+            errorCode: 'UNHANDLED_ASSISTANT_ERROR',
+            errorMessage:
+              err instanceof Error
+                ? err.message.replace(/(gsk_|sk-|AIza)[a-zA-Z0-9_-]{6,}/g, '[REDACTED]').slice(0, 200)
+                : String(err).slice(0, 200),
+          })
+        );
+        writeEvent('error', {
+          error: 'AI Assistant থেকে উত্তর আনা যায়নি। দয়া করে আবার চেষ্টা করুন। (UNHANDLED_ASSISTANT_ERROR)',
+          errorCode: 'UNHANDLED_ASSISTANT_ERROR',
+        });
+      } finally {
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+      return;
+    }
+
+    try {
       const result = await runSaaSAssistantChat({
         ctx,
         tenantId: tenantRes.tenantId,
         businessName,
         userEmail: authUser.email,
         message,
-        onDelta: (delta) => writeEvent('delta', { delta }),
       });
 
       if (!result.ok) {
-        writeEvent('error', {
+        console.error(
+          JSON.stringify({
+            scope: 'api_assistant_chat',
+            mode: 'json',
+            tenantId: tenantRes.tenantId,
+            model: result.model,
+            requestId: result.requestId,
+            errorCode: result.errorCode,
+            latencyMs: result.latencyMs,
+          })
+        );
+        const httpStatus =
+          result.errorCode === 'ASSISTANT_QUOTA_EXCEEDED' || result.errorCode === 'GROQ_RATE_LIMIT'
+            ? 429
+            : result.errorCode === 'INSUFFICIENT_CREDITS'
+            ? 402
+            : result.errorCode === 'EMPTY_INPUT'
+            ? 400
+            : result.errorCode === 'ASSISTANT_DISABLED' || result.errorCode === 'MAINTENANCE_MODE'
+            ? 503
+            : result.errorCode === 'GROQ_KEY_MISSING'
+            ? 503
+            : mapAIErrorToHttpStatus(result.errorCode);
+        res.status(httpStatus).json({
           error: result.errorMessage || mapAIErrorToBengali(result.errorCode),
           errorCode: result.errorCode,
           quota: result.quota,
         });
-      } else {
-        writeEvent('done', {
-          ok: true,
-          replyText: result.replyText,
-          toolsUsed: result.toolsUsed,
-          quota: result.quota,
-          model: result.model,
-          requestId: result.requestId,
-          latencyMs: result.latencyMs,
-          ticketCreated: result.ticketCreated ?? null,
-        });
+        return;
       }
-      res.end();
-      return;
-    }
 
-    const result = await runSaaSAssistantChat({
-      ctx,
-      tenantId: tenantRes.tenantId,
-      businessName,
-      userEmail: authUser.email,
-      message,
-    });
-
-    if (!result.ok) {
-      const httpStatus =
-        result.errorCode === 'ASSISTANT_QUOTA_EXCEEDED' || result.errorCode === 'GROQ_RATE_LIMIT'
-          ? 429
-          : result.errorCode === 'ASSISTANT_DISABLED' || result.errorCode === 'MAINTENANCE_MODE'
-          ? 503
-          : result.errorCode === 'GROQ_KEY_MISSING'
-          ? 503
-          : mapAIErrorToHttpStatus(result.errorCode);
-      res.status(httpStatus).json({
-        error: result.errorMessage || mapAIErrorToBengali(result.errorCode),
-        errorCode: result.errorCode,
+      res.json({
+        ok: true,
+        replyText: result.replyText,
+        toolsUsed: result.toolsUsed,
         quota: result.quota,
+        model: result.model,
+        requestId: result.requestId,
+        latencyMs: result.latencyMs,
+        ticketCreated: result.ticketCreated ?? null,
       });
-      return;
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          scope: 'api_assistant_chat',
+          mode: 'json',
+          tenantId: tenantRes.tenantId,
+          errorCode: 'UNHANDLED_ASSISTANT_ERROR',
+          errorMessage:
+            err instanceof Error
+              ? err.message.replace(/(gsk_|sk-|AIza)[a-zA-Z0-9_-]{6,}/g, '[REDACTED]').slice(0, 200)
+              : String(err).slice(0, 200),
+        })
+      );
+      res.status(500).json({
+        error: 'AI Assistant থেকে উত্তর আনা যায়নি। দয়া করে আবার চেষ্টা করুন। (UNHANDLED_ASSISTANT_ERROR)',
+        errorCode: 'UNHANDLED_ASSISTANT_ERROR',
+      });
     }
-
-    res.json({
-      ok: true,
-      replyText: result.replyText,
-      toolsUsed: result.toolsUsed,
-      quota: result.quota,
-      model: result.model,
-      requestId: result.requestId,
-      latencyMs: result.latencyMs,
-      ticketCreated: result.ticketCreated ?? null,
-    });
   });
 
   // ---- Phase 8: Super Admin & Public System Status Routes ----
