@@ -15,6 +15,7 @@ import {
   deleteSalesLead,
   fetchFollowUps,
   fetchSalesLeads,
+  fetchSocialCommerceIntelligence,
   LEAD_STATUSES,
   optOutSalesLead,
   scheduleSalesFollowUp,
@@ -24,6 +25,7 @@ import {
   type LeadSource,
   type LeadStatus,
   type SalesLeadRecord,
+  type SocialCommerceIntelligence,
 } from '../services/salesCrmClient';
 
 const PRIORITY_STYLE: Record<SalesLeadRecord['priority'], string> = {
@@ -36,9 +38,10 @@ export function LeadsView() {
   const { user, language } = useApp();
   const bn = language === 'bn';
 
-  const [tab, setTab] = useState<'leads' | 'followups'>('leads');
+  const [tab, setTab] = useState<'leads' | 'followups' | 'automation'>('leads');
   const [leads, setLeads] = useState<SalesLeadRecord[]>([]);
   const [followUps, setFollowUps] = useState<FollowUpRecord[]>([]);
+  const [intel, setIntel] = useState<SocialCommerceIntelligence | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -68,12 +71,14 @@ export function LeadsView() {
     setLoading(true);
     setError('');
     try {
-      const [leadsRes, fuRes] = await Promise.all([
+      const [leadsRes, fuRes, intelRes] = await Promise.all([
         fetchSalesLeads(user),
         fetchFollowUps(user),
+        fetchSocialCommerceIntelligence(user).catch(() => null),
       ]);
       setLeads(leadsRes.leads);
       setFollowUps(fuRes.followUps);
+      if (intelRes) setIntel(intelRes.intelligence);
     } catch (err) {
       setError(err instanceof Error ? err.message : bn ? 'তথ্য লোড করা যায়নি।' : 'Failed to load CRM data.');
     } finally {
@@ -307,6 +312,17 @@ export function LeadsView() {
         >
           {bn ? `ফলো-আপ রিমাইন্ডার (${followUps.length})` : `Follow-Ups (${followUps.length})`}
         </button>
+        <button
+          type="button"
+          onClick={() => setTab('automation')}
+          className={`px-4 py-2.5 text-sm font-semibold border-b-2 transition-colors ${
+            tab === 'automation'
+              ? 'border-[#D9571A] text-[#D9571A]'
+              : 'border-transparent text-gray-500 hover:text-gray-800'
+          }`}
+        >
+          {bn ? 'অটোমেশন ও সেগমেন্ট' : 'Automation & Segments'}
+        </button>
       </div>
 
       {tab === 'leads' ? (
@@ -447,7 +463,7 @@ export function LeadsView() {
             </div>
           )}
         </div>
-      ) : (
+      ) : tab === 'followups' ? (
         <div className="bg-white rounded-2xl border border-gray-200/80 p-5 space-y-3">
           <div className="text-xs text-gray-500">
             {bn
@@ -490,6 +506,77 @@ export function LeadsView() {
               ))}
             </div>
           )}
+        </div>
+      ) : (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="bg-white rounded-2xl border border-gray-200/80 p-4">
+              <div className="text-[11px] text-gray-500">{bn ? 'VIP / রিপিট কাস্টমার' : 'VIP / Repeat'}</div>
+              <div className="text-xl font-bold tabular-nums text-emerald-700 mt-1">{intel?.segmentCounts.vip_repeat ?? 0}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 p-4">
+              <div className="text-[11px] text-gray-500">{bn ? 'হাই-ইনটেন্ট রেডি' : 'High-Intent'}</div>
+              <div className="text-xl font-bold tabular-nums text-[#D9571A] mt-1">{intel?.segmentCounts.high_intent ?? 0}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 p-4">
+              <div className="text-[11px] text-gray-500">{bn ? 'অ্যাবানডনড চেকআউট' : 'Abandoned Checkout'}</div>
+              <div className="text-xl font-bold tabular-nums text-rose-600 mt-1">{intel?.abandonedCheckoutCount ?? 0}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 p-4">
+              <div className="text-[11px] text-gray-500">{bn ? 'প্রাইস-সেন্সিটিভ' : 'Price-Sensitive'}</div>
+              <div className="text-xl font-bold tabular-nums text-amber-700 mt-1">{intel?.segmentCounts.price_sensitive ?? 0}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 p-4">
+              <div className="text-[11px] text-gray-500">{bn ? 'সক্রিয় ২৪ ঘণ্টা উইন্ডো' : 'Active 24h Windows'}</div>
+              <div className="text-xl font-bold tabular-nums text-gray-900 mt-1">
+                {intel?.active24hWindows ?? 0}{' '}
+                <span className="text-xs font-normal text-gray-400">/ {(intel?.active24hWindows ?? 0) + (intel?.expired24hWindows ?? 0)}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl border border-gray-200/80 p-5 space-y-3">
+            <h2 className="text-sm font-bold text-gray-900">
+              {bn ? 'কাস্টমার লাইফটাইম ভ্যালু (LTV) ও রিপিট ক্রেতা' : 'Customer Lifetime Value (LTV) & Segments'}
+            </h2>
+            {!intel || intel.customerProfiles.length === 0 ? (
+              <div className="py-8 text-center text-xs text-gray-500 border border-dashed border-gray-200 rounded-xl">
+                {bn ? 'এখনো কোনো কাস্টমার LTV রেকর্ড নেই।' : 'No customer profiles or orders recorded yet.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-gray-100 text-gray-500">
+                      <th className="py-2 pr-3 font-semibold">{bn ? 'কাস্টমার' : 'Customer'}</th>
+                      <th className="py-2 px-3 font-semibold">{bn ? 'প্ল্যাটফর্ম' : 'Platform'}</th>
+                      <th className="py-2 px-3 font-semibold">{bn ? 'সেগমেন্ট' : 'Segment'}</th>
+                      <th className="py-2 px-3 font-semibold">{bn ? 'অর্ডার সংখ্যা' : 'Orders'}</th>
+                      <th className="py-2 pl-3 font-semibold text-right">LTV</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {intel.customerProfiles.slice(0, 30).map((cp) => (
+                      <tr key={cp.customerKey}>
+                        <td className="py-2.5 pr-3">
+                          <div className="font-semibold text-gray-900">{cp.customerName}</div>
+                          <div className="text-gray-400 tabular-nums">{cp.phone || '—'}</div>
+                        </td>
+                        <td className="py-2.5 px-3 capitalize text-gray-600">{cp.platform}</td>
+                        <td className="py-2.5 px-3 capitalize text-gray-700">{cp.segment.replace(/_/g, ' ')}</td>
+                        <td className="py-2.5 px-3 tabular-nums text-gray-800">
+                          {cp.orderCount} {cp.isRepeatCustomer ? '· Repeat' : ''}
+                        </td>
+                        <td className="py-2.5 pl-3 text-right font-semibold tabular-nums text-emerald-700">
+                          ৳{cp.lifetimeValueBdt.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       )}
 

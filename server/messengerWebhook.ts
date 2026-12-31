@@ -725,9 +725,16 @@ export async function runWithConcurrency<T>(
 
 export async function processMessengerWebhookPayload(body: unknown): Promise<void> {
   const payload = body as MetaWebhookBody;
-  if (!payload || payload.object !== 'page' || !Array.isArray(payload.entry)) {
+  if (
+    !payload ||
+    (payload.object !== 'page' && payload.object !== 'instagram') ||
+    !Array.isArray(payload.entry)
+  ) {
     return;
   }
+
+  const webhookChannel: 'messenger' | 'instagram' =
+    payload.object === 'instagram' ? 'instagram' : 'messenger';
 
   const messagingTasks: Array<{ entryPageId: string; event: MetaMessagingEvent }> = [];
   for (const entry of payload.entry) {
@@ -741,18 +748,23 @@ export async function processMessengerWebhookPayload(body: unknown): Promise<voi
   await runWithConcurrency(messagingTasks, 25, async ({ entryPageId, event }) => {
     const pageKey = (event.recipient?.id || event.sender?.id || entryPageId || 'default').trim();
     const senderKey = (event.sender?.id || event.recipient?.id || '').trim();
-    await enqueueByPage(`${pageKey}:${senderKey}`, async () => {
+    await enqueueByPage(`${webhookChannel}:${pageKey}:${senderKey}`, async () => {
       try {
         await handleSingleMessagingEvent(entryPageId, event);
       } catch (err) {
         logEvent({
           outcome: 'event_processing_error',
+          channel: webhookChannel,
           pageId: entryPageId,
           error: err instanceof Error ? err.message.slice(0, 140) : 'unknown',
         });
       }
     });
   });
+
+  if (webhookChannel === 'instagram') {
+    return;
+  }
 
   // Phase 6: Process Facebook Page post `feed` comment events cleanly
   const commentEvents = extractCommentEventsFromWebhook(body);

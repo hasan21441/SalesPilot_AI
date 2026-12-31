@@ -216,3 +216,84 @@ export function fetchRealSalesAnalytics(
 ): Promise<{ ok: true; analytics: RealSalesAnalytics }> {
   return authedJson(user, '/api/sales/analytics');
 }
+
+export type CustomerSegment =
+  | 'vip_repeat'
+  | 'high_intent'
+  | 'at_risk_abandoned'
+  | 'price_sensitive'
+  | 'new_prospect';
+
+export interface CustomerCrmInsight {
+  customerKey: string;
+  customerName: string;
+  phone: string;
+  email: string;
+  platform: string;
+  leadStatus: LeadStatus | 'Customer';
+  intentScore: number;
+  orderCount: number;
+  lifetimeValueBdt: number;
+  isRepeatCustomer: boolean;
+  segment: CustomerSegment;
+  interestedProducts: string[];
+  lastActivityAt: string;
+  optedOut: boolean;
+}
+
+export interface SocialCommerceIntelligence {
+  totalRevenueBdt: number;
+  averageOrderValueBdt: number;
+  totalOrders: number;
+  cancelledOrdersCount: number;
+  repeatCustomersCount: number;
+  abandonedCheckoutCount: number;
+  active24hWindows: number;
+  expired24hWindows: number;
+  bestSellingProducts: Array<{ productName: string; unitsSold: number; revenueBdt: number }>;
+  platformSales: Array<{ platform: string; orders: number; revenueBdt: number }>;
+  customerAcquisitionTrend: Array<{ date: string; label: string; leads: number; orders: number }>;
+  segmentCounts: Record<CustomerSegment, number>;
+  customerProfiles: CustomerCrmInsight[];
+  abandonedCheckoutLeads: Array<{
+    leadId: string;
+    customerName: string;
+    phone: string;
+    source: LeadSource;
+    intentScore: number;
+    budget: number | null;
+    interestedProducts: string[];
+    optedOut: boolean;
+    updatedAt: string;
+  }>;
+  generatedAt: string;
+}
+
+export interface ChannelIntegrationReadiness {
+  platform: 'facebook_messenger' | 'instagram_business';
+  configured: boolean;
+  webhookVerifyConfigured: boolean;
+  readyForOAuth: boolean;
+  connectedAccountsCount?: number;
+  status: 'unconfigured' | 'ready_for_oauth' | 'connected';
+  graphApiVersion: string;
+  redirectUri: string;
+  webhookPath: string;
+  requiredPermissions: string[];
+  missingEnvVars: string[];
+  appReviewRequirements: string[];
+}
+
+export function fetchSocialCommerceIntelligence(
+  user: User
+): Promise<{ ok: true; intelligence: SocialCommerceIntelligence }> {
+  return authedJson(user, '/api/sales/intelligence');
+}
+
+export function fetchMetaChannelsStatus(user: User): Promise<{
+  ok: true;
+  messenger: ChannelIntegrationReadiness;
+  instagram: ChannelIntegrationReadiness;
+}> {
+  return authedJson(user, '/api/meta/channels-status');
+}

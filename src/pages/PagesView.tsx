@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { MetaChannelReadinessPanel } from '../components/social/MetaChannelReadinessPanel';
 import {
   AlertCircle,
   AlertTriangle,
@@ -940,6 +941,8 @@ export function PagesView() {
           </div>
         </div>
       )}
+
+      <MetaChannelReadinessPanel />
     </div>
   );
 }

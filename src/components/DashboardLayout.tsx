@@ -13,6 +13,7 @@ import {
   Menu,
   MessageSquare,
   MessageSquareReply,
+  Moon,
   Package,
   PanelLeftClose,
   PanelLeftOpen,
@@ -21,6 +22,7 @@ import {
   Share2,
   ShoppingBag,
   Sparkles,
+  Sun,
   Truck,
   Users,
   X,
@@ -72,8 +74,26 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
     }
   });
   const [aiGroupOpen, setAiGroupOpen] = useState(true);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('salespilot_theme_v1') === 'dark';
+    } catch {
+      return false;
+    }
+  });
   const [verifying, setVerifying] = useState(false);
   const [resending, setResending] = useState(false);
+
+  React.useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) root.classList.add('dark');
+    else root.classList.remove('dark');
+    try {
+      window.localStorage.setItem('salespilot_theme_v1', darkMode ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
+  }, [darkMode]);
 
   const unreadTotal = conversations.reduce((sum, c) => sum + c.unreadCount, 0);
 
@@ -148,7 +168,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
     const layoutScope = isMobile ? 'mobile-nav' : 'desktop-nav';
 
     return (
-      <div className="h-full flex flex-col bg-white">
+      <div className="h-full flex flex-col bg-white dark:bg-[#171A21]">
         {/* Brand header with smooth collapse toggle */}
         <div
           className={`h-16 flex items-center border-b border-gray-100 shrink-0 ${
@@ -450,6 +470,17 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
                 বাংলা
               </button>
             </div>
+          )}
+
+          {!compact && (
+            <button
+              type="button"
+              onClick={() => setDarkMode((prev) => !prev)}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border border-gray-200 text-xs font-medium text-gray-600 hover:bg-gray-50 transition-colors"
+            >
+              {darkMode ? <Sun size={14} className="text-amber-500" /> : <Moon size={14} />}
+              <span>{darkMode ? (language === 'bn' ? 'লাইট থিম' : 'Light Theme') : (language === 'bn' ? 'ডার্ক থিম' : 'Dark Theme')}</span>
+            </button>
           )}
 
           {compact ? (

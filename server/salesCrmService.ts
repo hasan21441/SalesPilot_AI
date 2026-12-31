@@ -1450,3 +1450,311 @@ export async function computeRealSalesAnalytics(
     generatedAt: new Date().toISOString(),
   };
 }
+
+// ---- Social Commerce Intelligence (Revenue, LTV, Repeat Customers, Abandoned Checkouts, Segments) ----
+
+export type CustomerSegment =
+  | 'vip_repeat'
+  | 'high_intent'
+  | 'at_risk_abandoned'
+  | 'price_sensitive'
+  | 'new_prospect';
+
+export interface CustomerCrmInsight {
+  customerKey: string;
+  customerName: string;
+  phone: string;
+  email: string;
+  platform: string;
+  leadStatus: LeadStatus | 'Customer';
+  intentScore: number;
+  orderCount: number;
+  lifetimeValueBdt: number;
+  isRepeatCustomer: boolean;
+  segment: CustomerSegment;
+  interestedProducts: string[];
+  lastActivityAt: string;
+  optedOut: boolean;
+}
+
+export interface SocialCommerceIntelligence {
+  totalRevenueBdt: number;
+  averageOrderValueBdt: number;
+  totalOrders: number;
+  cancelledOrdersCount: number;
+  repeatCustomersCount: number;
+  abandonedCheckoutCount: number;
+  active24hWindows: number;
+  expired24hWindows: number;
+  bestSellingProducts: Array<{ productName: string; unitsSold: number; revenueBdt: number }>;
+  platformSales: Array<{ platform: string; orders: number; revenueBdt: number }>;
+  customerAcquisitionTrend: Array<{ date: string; label: string; leads: number; orders: number }>;
+  segmentCounts: Record<CustomerSegment, number>;
+  customerProfiles: CustomerCrmInsight[];
+  abandonedCheckoutLeads: Array<{
+    leadId: string;
+    customerName: string;
+    phone: string;
+    source: LeadSource;
+    intentScore: number;
+    budget: number | null;
+    interestedProducts: string[];
+    optedOut: boolean;
+    updatedAt: string;
+  }>;
+  generatedAt: string;
+}
+
+function normalizePhoneKey(raw: string): string {
+  const d = raw.replace(/\D/g, '');
+  if (d.length >= 10) return d.slice(-10);
+  return '';
+}
+
+function dayBucketKey(iso: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toISOString().slice(0, 10);
+}
+
+export async function computeSocialCommerceIntelligence(
+  tenantId: string,
+  preferredCtx?: ServerFirestoreContext | null
+): Promise<SocialCommerceIntelligence> {
+  const safeTenant = sanitizeDocId(tenantId);
+  const ctx = await resolveCtx(preferredCtx);
+
+  let orders: Record<string, unknown>[] = [];
+  let conversations: Record<string, unknown>[] = [];
+  if (ctx) {
+    try {
+      const [ordDocs, convDocs] = await Promise.all([
+        fsListCollection(ctx, `tenants/${safeTenant}/orders`, 300),
+        fsListCollection(ctx, `tenants/${safeTenant}/conversations`, 300),
+      ]);
+      orders = ordDocs;
+      conversations = convDocs;
+    } catch {
+      orders = [];
+      conversations = [];
+    }
+  }
+
+  const leads = await listTenantLeads(safeTenant, preferredCtx);
+
+  let totalRevenueBdt = 0;
+  let validOrdersCount = 0;
+  let cancelledOrdersCount = 0;
+
+  const productAgg = new Map<string, { productName: string; unitsSold: number; revenueBdt: number }>();
+  const platformAgg = new Map<string, { platform: string; orders: number; revenueBdt: number }>();
+  const customerOrderAgg = new Map<
+    string,
+    { name: string; phone: string; channel: string; orderCount: number; ltv: number; lastAt: string }
+  >();
+
+  // Build 7-day trend buckets ending today
+  const now = new Date();
+  const buckets: Array<{ date: string; label: string; leads: number; orders: number }> = [];
+  const bucketMap = new Map<string, { date: string; label: string; leads: number; orders: number }>();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now.getTime() - i * 86_400_000);
+    const key = d.toISOString().slice(0, 10);
+    const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    const entry = { date: key, label, leads: 0, orders: 0 };
+    buckets.push(entry);
+    bucketMap.set(key, entry);
+  }
+
+  for (const o of orders) {
+    const status = cleanStr(o.status, 32);
+    const isCancelled = status === 'Cancelled' || status === 'Returned';
+    const createdIso = normalizeIso(o.createdAtDate || o.createdAt || o.updatedAt);
+    const dayKey = dayBucketKey(createdIso);
+    if (dayKey && bucketMap.has(dayKey) && !isCancelled) {
+      bucketMap.get(dayKey)!.orders += 1;
+    }
+
+    if (isCancelled) {
+      cancelledOrdersCount += 1;
+      continue;
+    }
+
+    const total = Math.max(0, Number(o.totalAmount) || 0);
+    const qty = Math.max(1, Math.round(Number(o.quantity) || 1));
+    const channel = (cleanStr(o.channel, 32) || 'facebook').toLowerCase();
+    const customerName = cleanStr(o.customerName, 160) || 'Customer';
+    const phone = cleanStr(o.phone || o.customerPhone, 40);
+    const phoneKey = normalizePhoneKey(phone) || `name:${customerName.toLowerCase()}`;
+
+    totalRevenueBdt += total;
+    validOrdersCount += 1;
+
+    const pEntry = platformAgg.get(channel) || { platform: channel, orders: 0, revenueBdt: 0 };
+    pEntry.orders += 1;
+    pEntry.revenueBdt += total;
+    platformAgg.set(channel, pEntry);
+
+    const cEntry = customerOrderAgg.get(phoneKey) || {
+      name: customerName,
+      phone,
+      channel,
+      orderCount: 0,
+      ltv: 0,
+      lastAt: createdIso,
+    };
+    cEntry.orderCount += 1;
+    cEntry.ltv += total;
+    if (createdIso > cEntry.lastAt) cEntry.lastAt = createdIso;
+    customerOrderAgg.set(phoneKey, cEntry);
+
+    const items = Array.isArray(o.items) ? o.items : [];
+    if (items.length > 0) {
+      for (const rawItem of items) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const pName = cleanStr(item.productName || item.name, 160) || 'Product';
+        const iQty = Math.max(1, Math.round(Number(item.quantity) || 1));
+        const iRev = Math.max(0, Number(item.lineTotal) || Number(item.unitPrice) * iQty || 0);
+        const k = pName.toLowerCase();
+        const prev = productAgg.get(k) || { productName: pName, unitsSold: 0, revenueBdt: 0 };
+        prev.unitsSold += iQty;
+        prev.revenueBdt += iRev;
+        productAgg.set(k, prev);
+      }
+    } else {
+      const pName = cleanStr(o.productSummary, 160) || 'Product';
+      const k = pName.toLowerCase();
+      const prev = productAgg.get(k) || { productName: pName, unitsSold: 0, revenueBdt: 0 };
+      prev.unitsSold += qty;
+      prev.revenueBdt += total;
+      productAgg.set(k, prev);
+    }
+  }
+
+  const segmentCounts: Record<CustomerSegment, number> = {
+    vip_repeat: 0,
+    high_intent: 0,
+    at_risk_abandoned: 0,
+    price_sensitive: 0,
+    new_prospect: 0,
+  };
+
+  const customerMap = new Map<string, CustomerCrmInsight>();
+  const abandonedCheckoutLeads: SocialCommerceIntelligence['abandonedCheckoutLeads'] = [];
+
+  for (const lead of leads) {
+    const dayKey = dayBucketKey(lead.createdAt);
+    if (dayKey && bucketMap.has(dayKey)) {
+      bucketMap.get(dayKey)!.leads += 1;
+    }
+
+    const key = normalizePhoneKey(lead.phone) || `lead:${lead.leadId}`;
+    const ord = customerOrderAgg.get(key) || customerOrderAgg.get(`name:${lead.customerName.toLowerCase()}`);
+    const orderCount = ord?.orderCount || 0;
+    const ltv = ord?.ltv || 0;
+    const isRepeat = orderCount >= 2;
+    const isAbandoned =
+      orderCount === 0 &&
+      (lead.status === 'Interested' || lead.status === 'Qualified') &&
+      !lead.optedOut;
+
+    if (isAbandoned) {
+      abandonedCheckoutLeads.push({
+        leadId: lead.leadId,
+        customerName: lead.customerName,
+        phone: lead.phone,
+        source: lead.source,
+        intentScore: lead.intentScore,
+        budget: lead.budget,
+        interestedProducts: lead.interestedProducts,
+        optedOut: lead.optedOut,
+        updatedAt: lead.updatedAt,
+      });
+    }
+
+    let segment: CustomerSegment = 'new_prospect';
+    if (isRepeat || ltv >= 5000) segment = 'vip_repeat';
+    else if (isAbandoned && lead.intentScore >= 65) segment = 'at_risk_abandoned';
+    else if (lead.objectionTags.some((t) => t.toLowerCase().includes('price'))) segment = 'price_sensitive';
+    else if (lead.priority === 'high') segment = 'high_intent';
+
+    segmentCounts[segment] += 1;
+    customerMap.set(key, {
+      customerKey: key,
+      customerName: lead.customerName,
+      phone: lead.phone || ord?.phone || '',
+      email: lead.email,
+      platform: lead.source,
+      leadStatus: lead.status,
+      intentScore: lead.intentScore,
+      orderCount,
+      lifetimeValueBdt: Math.round(ltv),
+      isRepeatCustomer: isRepeat,
+      segment,
+      interestedProducts: lead.interestedProducts,
+      lastActivityAt: lead.updatedAt || lead.createdAt,
+      optedOut: lead.optedOut,
+    });
+  }
+
+  for (const [k, ord] of customerOrderAgg.entries()) {
+    if (customerMap.has(k)) continue;
+    const isRepeat = ord.orderCount >= 2;
+    const segment: CustomerSegment = isRepeat || ord.ltv >= 5000 ? 'vip_repeat' : 'new_prospect';
+    segmentCounts[segment] += 1;
+    customerMap.set(k, {
+      customerKey: k,
+      customerName: ord.name,
+      phone: ord.phone,
+      email: '',
+      platform: ord.channel,
+      leadStatus: 'Customer',
+      intentScore: isRepeat ? 95 : 80,
+      orderCount: ord.orderCount,
+      lifetimeValueBdt: Math.round(ord.ltv),
+      isRepeatCustomer: isRepeat,
+      segment,
+      interestedProducts: [],
+      lastActivityAt: ord.lastAt,
+      optedOut: false,
+    });
+  }
+
+  const nowMs = Date.now();
+  let active24hWindows = 0;
+  let expired24hWindows = 0;
+  for (const c of conversations) {
+    const lastIso = normalizeIso(c.lastMessageAt || c.updatedAt);
+    const ms = Date.parse(lastIso);
+    if (Number.isFinite(ms) && nowMs - ms <= 24 * 3_600_000) active24hWindows += 1;
+    else expired24hWindows += 1;
+  }
+
+  const profiles = Array.from(customerMap.values()).sort(
+    (a, b) => b.lifetimeValueBdt - a.lifetimeValueBdt || b.intentScore - a.intentScore
+  );
+
+  return {
+    totalRevenueBdt: Math.round(totalRevenueBdt),
+    averageOrderValueBdt: validOrdersCount > 0 ? Math.round(totalRevenueBdt / validOrdersCount) : 0,
+    totalOrders: validOrdersCount,
+    cancelledOrdersCount,
+    repeatCustomersCount: profiles.filter((p) => p.isRepeatCustomer).length,
+    abandonedCheckoutCount: abandonedCheckoutLeads.length,
+    active24hWindows,
+    expired24hWindows,
+    bestSellingProducts: Array.from(productAgg.values())
+      .sort((a, b) => b.revenueBdt - a.revenueBdt || b.unitsSold - a.unitsSold)
+      .slice(0, 8),
+    platformSales: Array.from(platformAgg.values()).sort((a, b) => b.revenueBdt - a.revenueBdt),
+    customerAcquisitionTrend: buckets,
+    segmentCounts,
+    customerProfiles: profiles.slice(0, 100),
+    abandonedCheckoutLeads: abandonedCheckoutLeads
+      .sort((a, b) => b.intentScore - a.intentScore)
+      .slice(0, 50),
+    generatedAt: new Date().toISOString(),
+  };
+}

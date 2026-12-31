@@ -19,6 +19,13 @@ export const REQUIRED_META_PERMISSIONS = [
   'pages_messaging',
 ] as const;
 
+export const REQUIRED_INSTAGRAM_PERMISSIONS = [
+  'instagram_basic',
+  'instagram_manage_messages',
+  'pages_show_list',
+  'pages_manage_metadata',
+] as const;
+
 export const REQUIRED_PAGE_TASKS = ['MANAGE', 'CREATE_CONTENT', 'MODERATE', 'MESSAGING'];
 
 const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes

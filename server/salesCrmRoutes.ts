@@ -12,6 +12,7 @@ import {
 import {
   cancelFollowUp,
   computeRealSalesAnalytics,
+  computeSocialCommerceIntelligence,
   createOrUpdateLead,
   deleteTenantLead,
   LEAD_STATUSES,
@@ -24,6 +25,9 @@ import {
   type LeadSource,
   type LeadStatus,
 } from './salesCrmService.ts';
+import { getInstagramIntegrationReadiness } from './instagramService.ts';
+import { getMetaConfigStatus } from './metaOAuth.ts';
+import { getPlatformCredential } from './platformSecretsVault.ts';
 
 /**
  * Tenant-authenticated REST API routes for the Autonomous AI Sales Agent:
@@ -337,6 +341,57 @@ export function registerSalesCrmRoutes(app: Express): void {
       res.json({ ok: true, analytics });
     } catch {
       res.status(500).json({ ok: false, error: 'সেলস অ্যানালিটিক্স লোড করা যায়নি।' });
+    }
+  });
+
+  // ---- Social Commerce Intelligence (Revenue, Best-Sellers, Platform Sales, LTV, Segments, Abandoned Checkouts) ----
+  app.get('/api/sales/intelligence', async (req: Request, res: Response) => {
+    const auth = await authenticateTenant(req, res);
+    if (!auth) return;
+    try {
+      const intelligence = await computeSocialCommerceIntelligence(auth.tenantId, auth.ctx);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, intelligence });
+    } catch {
+      res.status(500).json({ ok: false, error: 'সোশ্যাল কমার্স ইন্টেলিজেন্স লোড করা যায়নি।' });
+    }
+  });
+
+  // ---- Honest Official Meta Messenger & Instagram Readiness Status ----
+  app.get('/api/meta/channels-status', async (req: Request, res: Response) => {
+    const auth = await authenticateTenant(req, res);
+    if (!auth) return;
+    try {
+      const metaCfg = getMetaConfigStatus();
+      const verifyConfigured = Boolean(getPlatformCredential('META_VERIFY_TOKEN'));
+      const instagram = getInstagramIntegrationReadiness(0);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        messenger: {
+          platform: 'facebook_messenger',
+          configured: metaCfg.configured,
+          webhookVerifyConfigured: verifyConfigured,
+          readyForOAuth: metaCfg.readyToConnect,
+          status: metaCfg.readyToConnect ? 'ready_for_oauth' : 'unconfigured',
+          graphApiVersion: metaCfg.graphApiVersion,
+          redirectUri: metaCfg.redirectUri,
+          webhookPath: '/api/webhooks/messenger',
+          requiredPermissions: metaCfg.requiredPermissions,
+          missingEnvVars: [
+            ...metaCfg.missingEnvVars,
+            ...(verifyConfigured ? [] : ['META_VERIFY_TOKEN']),
+          ],
+          appReviewRequirements: [
+            'Facebook Page must be linked and authorized via official Meta OAuth.',
+            'Meta App Review approval is required for pages_messaging in Live Mode.',
+            'Webhook subscription must verify hub.verify_token and X-Hub-Signature-256.',
+          ],
+        },
+        instagram,
+      });
+    } catch {
+      res.status(500).json({ ok: false, error: 'চ্যানেল স্ট্যাটাস লোড করা যায়নি।' });
     }
   });
 }
