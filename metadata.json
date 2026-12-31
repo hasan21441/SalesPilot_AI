@@ -1,0 +1,8 @@
+{
+  "name": "Remix SalesPilot AI",
+  "description": "আপনার ফেসবুক পেজের ২৪/৭ AI সেলসম্যান — বাংলাদেশি F-commerce ও ই-কমার্স ব্যবসার জন্য মাল্টি-টেন্যান্ট AI সেলস এজেন্ট SaaS প্ল্যাটফর্ম।",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

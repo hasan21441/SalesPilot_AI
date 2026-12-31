@@ -1,0 +1,254 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Hind Siliguri", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Hind Siliguri", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-brand-50: #FFF5EE;
+  --color-brand-100: #FDE7D8;
+  --color-brand-200: #FBCBB0;
+  --color-brand-500: #E85D1A;
+  --color-brand-600: #D9571A;
+  --color-brand-700: #B8420E;
+  --color-brand-800: #93340B;
+}
+
+:root {
+  --ease-premium: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 160ms;
+  --duration-base: 260ms;
+  --duration-slow: 420ms;
+}
+
+@layer base {
+  html {
+    font-family: "Hind Siliguri", "Plus Jakarta Sans", system-ui, sans-serif;
+    scroll-behavior: smooth;
+    background-color: #F7F7F8;
+    color: #111827;
+  }
+
+  button,
+  a {
+    cursor: pointer;
+  }
+
+  input,
+  textarea,
+  select {
+    transition: border-color var(--duration-fast) var(--ease-premium),
+      background-color var(--duration-fast) var(--ease-premium),
+      box-shadow var(--duration-fast) var(--ease-premium);
+  }
+
+  button:not(:disabled) {
+    transition: transform var(--duration-fast) var(--ease-snappy),
+      background-color var(--duration-fast) var(--ease-premium),
+      border-color var(--duration-fast) var(--ease-premium),
+      color var(--duration-fast) var(--ease-premium),
+      box-shadow var(--duration-fast) var(--ease-premium),
+      opacity var(--duration-fast) var(--ease-premium);
+  }
+
+  button:not(:disabled):active {
+    transform: scale(0.975);
+  }
+
+  *:focus-visible {
+    outline: 2px solid #D9571A;
+    outline-offset: 2px;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Signature brand surfaces with subtle ambient depth */
+.hero-orange-card {
+  background: linear-gradient(135deg, #F07323 0%, #D9571A 52%, #C2410C 100%);
+  background-size: 160% 160%;
+  animation: heroGradientDrift 14s ease-in-out infinite;
+}
+
+.espresso-promo-banner {
+  background: linear-gradient(125deg, #2B1206 0%, #4A1D09 55%, #7C2D12 100%);
+  background-size: 150% 150%;
+  animation: heroGradientDrift 18s ease-in-out infinite;
+}
+
+.ambient-auth-bg {
+  background:
+    radial-gradient(640px circle at 12% 14%, rgba(217, 87, 26, 0.085), transparent 62%),
+    radial-gradient(540px circle at 88% 84%, rgba(240, 115, 35, 0.065), transparent 60%),
+    #F7F7F8;
+}
+
+.ambient-hero-bg {
+  background:
+    radial-gradient(760px circle at 78% 18%, rgba(217, 87, 26, 0.07), transparent 60%),
+    radial-gradient(600px circle at 14% 85%, rgba(249, 115, 22, 0.045), transparent 60%),
+    #FFFFFF;
+}
+
+/* GPU-only subtle card elevation & lift */
+.card-lift {
+  transition: transform var(--duration-base) var(--ease-premium),
+    box-shadow var(--duration-base) var(--ease-premium),
+    border-color var(--duration-base) var(--ease-premium);
+  will-change: transform;
+}
+
+.card-lift:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 28px -12px rgba(17, 24, 39, 0.14), 0 4px 10px -6px rgba(17, 24, 39, 0.06);
+}
+
+/* Modal & Overlay animations (compositor-only, smooth reverse-feel entrance) */
+@keyframes backdropFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalPanelIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes heroGradientDrift {
+  0%, 100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+@keyframes typingBounce {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  30% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+@keyframes subtleStatusPulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.65);
+    opacity: 0;
+  }
+}
+
+@keyframes skeletonShimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.modal-backdrop-enter {
+  animation: backdropFadeIn 200ms var(--ease-premium) both;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+.modal-panel-enter {
+  animation: modalPanelIn 240ms var(--ease-premium) both;
+  will-change: transform, opacity;
+}
+
+.typing-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background-color: currentColor;
+  animation: typingBounce 1.2s ease-in-out infinite;
+}
+
+.typing-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.typing-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.live-pulse-ring {
+  animation: subtleStatusPulse 2.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.skeleton-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.skeleton-shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.55) 50%,
+    transparent 100%
+  );
+  animation: skeletonShimmer 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .hero-orange-card,
+  .espresso-promo-banner,
+  .typing-dot,
+  .live-pulse-ring,
+  .skeleton-shimmer::after,
+  .modal-backdrop-enter,
+  .modal-panel-enter {
+    animation: none !important;
+  }
+  .card-lift:hover,
+  button:not(:disabled):active {
+    transform: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* Clean custom scrollbars for inbox & horizontal strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

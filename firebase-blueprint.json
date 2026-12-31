@@ -1,0 +1,805 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Tenant owner user profile stored separately under /users/{userId} with strict immutable role and tenantId.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["owner"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "tenantId", "fullName", "businessName", "email", "phone", "role", "status", "createdAt", "updatedAt"]
+    },
+    "TenantProfile": {
+      "title": "TenantProfile",
+      "description": "Multi-tenant business owner profile, subscription plan, and wallet metadata.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "planId": { "type": "string", "enum": ["starter", "growth", "business"] },
+        "subscriptionPlan": { "type": "string", "enum": ["starter", "growth", "business"] },
+        "availableCredits": { "type": "integer" },
+        "totalBonusCredits": { "type": "integer" },
+        "unlimitedAI": { "type": "boolean" },
+        "unlimitedAIUntil": { "type": "string", "maxLength": 64 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "balanceBdt": { "type": "number" },
+        "totalCreditsUsed": { "type": "integer" },
+        "currency": { "type": "string", "enum": ["BDT"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "ownerName", "businessName", "email", "planId", "subscriptionPlan", "availableCredits", "balanceBdt", "totalCreditsUsed", "currency", "status", "createdAt", "updatedAt"]
+    },
+    "TenantGeneralSettings": {
+      "title": "TenantGeneralSettings",
+      "description": "Editable business general settings scoped at /tenants/{tenantId}/settings/general.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "businessDescription": { "type": "string", "maxLength": 600 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "format": "email", "maxLength": 180 },
+        "address": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "businessName", "businessDescription", "phone", "email", "address", "updatedAt"]
+    },
+    "DeliverySettings": {
+      "title": "DeliverySettings",
+      "description": "Tenant delivery charge configuration at /tenants/{tenantId}/settings/delivery.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "insideDhakaCharge": { "type": "number" },
+        "outsideDhakaCharge": { "type": "number" },
+        "freeDeliveryThreshold": { "type": "number" },
+        "defaultDeliveryCharge": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "insideDhakaCharge", "outsideDhakaCharge", "defaultDeliveryCharge", "updatedAt"]
+    },
+    "AIPersonalitySettings": {
+      "title": "AIPersonalitySettings",
+      "description": "Tenant AI sales agent personality configuration at /tenants/{tenantId}/settings/aiPersonality.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "agentName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "speakingStyle": { "type": "string", "enum": ["friendly", "professional", "casual", "formal", "sales_oriented"] },
+        "responseLanguage": { "type": "string", "enum": ["bn", "banglish", "en", "auto"] },
+        "greetingMessage": { "type": "string", "maxLength": 600 },
+        "customInstructions": { "type": "string", "maxLength": 2000 },
+        "responseLength": { "type": "string", "enum": ["short", "medium", "detailed"] },
+        "aiEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "agentName", "speakingStyle", "responseLanguage", "greetingMessage", "customInstructions", "responseLength", "updatedAt"]
+    },
+    "TenantOverviewStats": {
+      "title": "TenantOverviewStats",
+      "description": "Dashboard overview counters scoped at /tenants/{tenantId}/stats/overview with protected credit balance.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "totalPages": { "type": "integer" },
+        "totalConversations": { "type": "integer" },
+        "totalOrders": { "type": "integer" },
+        "availableCredits": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "totalPages", "totalConversations", "totalOrders", "availableCredits", "updatedAt"]
+    },
+    "ProductItem": {
+      "title": "ProductItem",
+      "description": "Merchant product catalog item scoped under a tenant (costPrice is private owner-only).",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productName": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "productDescription": { "type": "string", "maxLength": 1200 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "category": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 1200 },
+        "regularPrice": { "type": "number" },
+        "discountPrice": { "type": "number" },
+        "costPrice": { "type": "number" },
+        "productImages": { "type": "array" },
+        "deliveryCharge": { "type": "number" },
+        "deliveryChargeInside": { "type": "number" },
+        "deliveryChargeOutside": { "type": "number" },
+        "stockStatus": { "type": "string", "enum": ["in_stock", "low_stock", "out_of_stock"] },
+        "stockQuantity": { "type": "integer" },
+        "stockQty": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "imageUrl": { "type": "string", "maxLength": 500 },
+        "accentTone": { "type": "string", "maxLength": 80 },
+        "updatedAtLabel": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "name", "sku", "category", "description", "regularPrice", "deliveryChargeInside", "deliveryChargeOutside", "stockStatus", "stockQty", "accentTone", "updatedAtLabel", "createdAt", "updatedAt"]
+    },
+    "TenantFAQItem": {
+      "title": "TenantFAQItem",
+      "description": "Tenant frequently asked question stored at /tenants/{tenantId}/faqs/{faqId}.",
+      "type": "object",
+      "properties": {
+        "faqId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "question": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "answer": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "category": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["faqId", "tenantId", "ownerId", "question", "answer", "category", "createdAt", "updatedAt"]
+    },
+    "KnowledgeBaseDoc": {
+      "title": "KnowledgeBaseDoc",
+      "description": "Structured knowledge base section stored under /tenants/{tenantId}/knowledgeBase/{docId}.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "updatedAt"]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Customer order record isolated by tenantId and ownerId.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 400 },
+        "productSummary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "quantity": { "type": "integer" },
+        "deliveryCharge": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["Pending", "Confirmed", "Processing", "Shipped", "Delivered", "Cancelled"] },
+        "channel": { "type": "string", "enum": ["facebook", "instagram", "whatsapp", "website", "phone"] },
+        "dateLabel": { "type": "string", "maxLength": 40 },
+        "createdAtDate": { "type": "string", "maxLength": 20 },
+        "edited": { "type": "boolean" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "pageId": { "type": "string", "maxLength": 128 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "customerAddress": { "type": "string", "maxLength": 400 },
+        "deliveryArea": { "type": "string", "enum": ["inside_dhaka", "outside_dhaka"] },
+        "items": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cod", "bkash", "nagad", "bank_transfer", "other"] },
+        "customerNote": { "type": "string", "maxLength": 500 },
+        "orderStatus": { "type": "string", "enum": ["pending", "confirmed", "processing", "shipped", "delivered", "cancelled"] },
+        "source": { "type": "string", "enum": ["manual", "messenger_ai"] },
+        "orderFingerprint": { "type": "string", "maxLength": 64 },
+        "courierProvider": { "type": "string", "maxLength": 40 },
+        "courierBookingStatus": { "type": "string", "enum": ["not_booked", "pending", "booked", "failed", "cancelled"] },
+        "courierConsignmentId": { "type": "string", "maxLength": 80 },
+        "courierTrackingCode": { "type": "string", "maxLength": 80 },
+        "courierTrackingUrl": { "type": "string", "maxLength": 300 },
+        "courierBookedAt": { "type": "string", "maxLength": 64 },
+        "courierResponseReference": { "type": "string", "maxLength": 160 },
+        "courierDeliveryStatus": { "type": "string", "maxLength": 80 },
+        "courierLastTrackingAt": { "type": "string", "maxLength": 64 },
+        "courierLastError": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "orderNumber", "customerName", "phone", "address", "productSummary", "quantity", "deliveryCharge", "totalAmount", "status", "channel", "dateLabel", "createdAtDate", "createdAt", "updatedAt"]
+    },
+    "ConnectedChannel": {
+      "title": "ConnectedChannel",
+      "description": "Connected social channel metadata (no raw OAuth secrets stored on client).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "platform": { "type": "string", "enum": ["facebook", "instagram", "whatsapp"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "handle": { "type": "string", "maxLength": 120 },
+        "connected": { "type": "boolean" },
+        "aiEnabled": { "type": "boolean" },
+        "inboxReplyEnabled": { "type": "boolean" },
+        "commentReplyEnabled": { "type": "boolean" },
+        "commentReplyLocked": { "type": "boolean" },
+        "statusNote": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "platform", "name", "handle", "connected", "aiEnabled", "inboxReplyEnabled", "commentReplyEnabled", "statusNote", "updatedAt"]
+    },
+    "AIAgentConfig": {
+      "title": "AIAgentConfig",
+      "description": "Tenant AI sales agent settings stored at /tenants/{tenantId}/settings/aiAgent.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "enabled": { "type": "boolean" },
+        "scheduleMode": { "type": "string", "enum": ["always", "custom"] },
+        "scheduleRange": { "type": "string", "maxLength": 100 },
+        "language": { "type": "string", "enum": ["bn_en_banglish", "bn_only", "en_only"] },
+        "tone": { "type": "string", "enum": ["friendly", "professional", "sales_focused"] },
+        "welcomeMessage": { "type": "string", "maxLength": 600 },
+        "businessSummary": { "type": "string", "maxLength": 1200 },
+        "autoCollectOrder": { "type": "boolean" },
+        "askPhoneFirst": { "type": "boolean" },
+        "askAddressConfirmation": { "type": "boolean" },
+        "humanTakeoverEnabled": { "type": "boolean" },
+        "takeoverKeywords": { "type": "string", "maxLength": 500 },
+        "autoReplyDelaySec": { "type": "integer" },
+        "replyToComments": { "type": "boolean" },
+        "followUpEnabled": { "type": "boolean" },
+        "followUpMinutes": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "enabled", "scheduleMode", "scheduleRange", "language", "tone", "welcomeMessage", "businessSummary", "autoCollectOrder", "askPhoneFirst", "askAddressConfirmation", "humanTakeoverEnabled", "takeoverKeywords", "autoReplyDelaySec", "replyToComments", "followUpEnabled", "followUpMinutes", "updatedAt"]
+    },
+    "KnowledgeBaseData": {
+      "title": "KnowledgeBaseData",
+      "description": "Legacy tenant business policies and bounded FAQs stored at /tenants/{tenantId}/settings/knowledgeBase.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessInfo": { "type": "string", "maxLength": 2000 },
+        "returnPolicy": { "type": "string", "maxLength": 2000 },
+        "deliveryPolicy": { "type": "string", "maxLength": 2000 },
+        "paymentMethods": { "type": "string", "maxLength": 500 },
+        "faqs": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "businessInfo", "returnPolicy", "deliveryPolicy", "paymentMethods", "faqs", "updatedAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized platform administrator entry keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 180 },
+        "label": { "type": "string", "maxLength": 80 },
+        "addedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "label", "addedBy", "createdAt", "updatedAt"]
+    },
+    "FacebookPage": {
+      "title": "FacebookPage",
+      "description": "Non-secret Meta Facebook Page connection metadata scoped per tenant. Encrypted Page Access Tokens are NEVER stored in this collection.",
+      "type": "object",
+      "properties": {
+        "pageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pageName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "pagePicture": { "type": "string", "maxLength": 800 },
+        "pageCategory": { "type": "string", "maxLength": 120 },
+        "connectedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "connectionStatus": { "type": "string", "enum": ["Connected", "Token Expired", "Reauthorization Required", "Permission Missing", "Disconnected"] },
+        "grantedPermissions": { "type": "array" },
+        "pageTasks": { "type": "array" },
+        "tokenSecretReference": { "type": "string", "maxLength": 128 },
+        "tokenExpiresAt": { "type": "string", "maxLength": 64 },
+        "lastTokenValidationAt": { "type": "string", "maxLength": 64 },
+        "aiAgentEnabled": { "type": "boolean" },
+        "connectedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["pageId", "pageName", "pagePicture", "pageCategory", "connectedBy", "tenantId", "ownerId", "connectionStatus", "grantedPermissions", "pageTasks", "tokenSecretReference", "tokenExpiresAt", "lastTokenValidationAt", "aiAgentEnabled", "connectedAt", "updatedAt"]
+    },
+    "Conversation": {
+      "title": "Conversation",
+      "description": "Tenant-scoped Facebook Messenger conversation state including 30-minute Human Takeover metadata.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["facebook"] },
+        "customerPsid": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 140 },
+        "customerProfilePic": { "type": "string", "maxLength": 800 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 400 },
+        "aiEnabled": { "type": "boolean" },
+        "pauseReason": { "type": "string", "enum": ["", "human_takeover", "manual_pause", "global_disabled", "insufficient_credits"] },
+        "humanTakeoverUntil": { "type": "string", "maxLength": 64 },
+        "lastHumanReplyAt": { "type": "string", "maxLength": 64 },
+        "lastMessageText": { "type": "string", "maxLength": 300 },
+        "lastMessageSender": { "type": "string", "enum": ["customer", "ai", "human"] },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "unreadCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["conversationId", "tenantId", "ownerId", "pageId", "channel", "customerPsid", "customerName", "aiEnabled", "pauseReason", "humanTakeoverUntil", "lastHumanReplyAt", "lastMessageText", "lastMessageSender", "lastMessageAt", "unreadCount", "createdAt", "updatedAt"]
+    },
+    "ConversationMessage": {
+      "title": "ConversationMessage",
+      "description": "Individual customer, AI, or human reply inside a tenant Messenger conversation.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderType": { "type": "string", "enum": ["customer", "ai", "human"] },
+        "text": { "type": "string", "maxLength": 4000 },
+        "aiGenerated": { "type": "boolean" },
+        "facebookMessageId": { "type": "string", "maxLength": 200 },
+        "deliveryStatus": { "type": "string", "enum": ["received", "sent", "failed", "pending"] },
+        "errorCode": { "type": "string", "maxLength": 64 },
+        "orderCreatedId": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "conversationId", "tenantId", "ownerId", "senderType", "text", "aiGenerated", "facebookMessageId", "deliveryStatus", "errorCode", "orderCreatedId", "timestamp"]
+    },
+    "CommentAutomation": {
+      "title": "CommentAutomation",
+      "description": "Tenant-scoped Facebook Page post comment-to-inbox automation rules.",
+      "type": "object",
+      "properties": {
+        "automationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "pageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "pageName": { "type": "string", "maxLength": 160 },
+        "enabled": { "type": "boolean" },
+        "selectedPostIds": { "type": "array" },
+        "publicReplyEnabled": { "type": "boolean" },
+        "publicReplyTemplate": { "type": "string", "maxLength": 1000 },
+        "privateReplyEnabled": { "type": "boolean" },
+        "privateReplyTemplate": { "type": "string", "maxLength": 1500 },
+        "aiReplyEnabled": { "type": "boolean" },
+        "keywordRules": { "type": "array" },
+        "fallbackPublicReply": { "type": "string", "maxLength": 1000 },
+        "fallbackPrivateReply": { "type": "string", "maxLength": 1500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["automationId", "tenantId", "ownerId", "pageId", "pageName", "enabled", "selectedPostIds", "publicReplyEnabled", "publicReplyTemplate", "privateReplyEnabled", "privateReplyTemplate", "aiReplyEnabled", "keywordRules", "fallbackPublicReply", "fallbackPrivateReply", "createdAt", "updatedAt"]
+    },
+    "CourierSettings": {
+      "title": "CourierSettings",
+      "description": "Non-secret per-tenant Steadfast Courier metadata (API keys are stored encrypted strictly in server vault).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provider": { "type": "string", "enum": ["steadfast"] },
+        "connected": { "type": "boolean" },
+        "apiKeyLast4": { "type": "string", "maxLength": 16 },
+        "merchantId": { "type": "string", "maxLength": 120 },
+        "storeId": { "type": "string", "maxLength": 120 },
+        "pickupAddress": { "type": "string", "maxLength": 300 },
+        "contactPhone": { "type": "string", "maxLength": 32 },
+        "pickupInfo": { "type": "string", "maxLength": 300 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "provider", "connected", "apiKeyLast4", "merchantId", "storeId", "pickupAddress", "contactPhone", "pickupInfo", "updatedAt"]
+    },
+    "TenantCreditBalance": {
+      "title": "TenantCreditBalance",
+      "description": "Server-authoritative tenant credit wallet balance (client read-only, server write-only).",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "availableCredits": { "type": "integer" },
+        "totalPurchased": { "type": "integer" },
+        "totalUsed": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "ownerId", "availableCredits", "totalPurchased", "totalUsed", "createdAt", "updatedAt"]
+    },
+    "CreditTransaction": {
+      "title": "CreditTransaction",
+      "description": "Immutable per-tenant credit ledger entry written strictly by server-side Firestore transactions.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["purchase", "deduction", "refund", "adjustment"] },
+        "amount": { "type": "integer" },
+        "balanceBefore": { "type": "integer" },
+        "balanceAfter": { "type": "integer" },
+        "description": { "type": "string", "maxLength": 240 },
+        "referenceId": { "type": "string", "maxLength": 160 },
+        "idempotencyKey": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["transactionId", "tenantId", "ownerId", "type", "amount", "balanceBefore", "balanceAfter", "description", "referenceId", "idempotencyKey", "createdAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Server-verified UddoktaPay or bKash payment record per tenant (no secrets or access tokens).",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "gateway": { "type": "string", "enum": ["uddoktapay", "bkash"] },
+        "packageId": { "type": "string", "maxLength": 64 },
+        "credits": { "type": "integer" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "enum": ["BDT"] },
+        "paymentReference": { "type": "string", "maxLength": 128 },
+        "gatewayInvoiceId": { "type": "string", "maxLength": 160 },
+        "gatewayPaymentId": { "type": "string", "maxLength": 160 },
+        "gatewayTransactionId": { "type": "string", "maxLength": 160 },
+        "paymentStatus": { "type": "string", "enum": ["pending", "processing", "completed", "failed", "cancelled", "expired"] },
+        "statusReason": { "type": "string", "maxLength": 240 },
+        "verifiedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["paymentId", "tenantId", "ownerId", "gateway", "packageId", "credits", "amount", "currency", "paymentReference", "paymentStatus", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable server-generated Super Admin audit trail record (secrets auto-redacted; client write strictly denied).",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "adminId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "adminEmail": { "type": "string", "format": "email", "maxLength": 180 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "targetType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "targetId": { "type": "string", "maxLength": 160 },
+        "previousValue": { "type": "object" },
+        "newValue": { "type": "object" },
+        "reason": { "type": "string", "maxLength": 500 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "metadata": { "type": "object" }
+      },
+      "required": ["logId", "adminId", "adminEmail", "action", "targetType", "targetId", "reason", "timestamp"]
+    },
+    "PlatformSystemSettings": {
+      "title": "PlatformSystemSettings",
+      "description": "Server-controlled global SaaS configuration (zero secrets; client write denied).",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "maxLength": 120 },
+        "supportEmail": { "type": "string", "maxLength": 180 },
+        "supportPhone": { "type": "string", "maxLength": 40 },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessageBn": { "type": "string", "maxLength": 400 },
+        "registrationsOpen": { "type": "boolean" },
+        "globalAIEnabled": { "type": "boolean" },
+        "salesAgentEnabled": { "type": "boolean" },
+        "assistantEnabled": { "type": "boolean" },
+        "defaultDailyAIReplyLimit": { "type": "integer" },
+        "assistantDailyLimit": { "type": "integer" },
+        "assistantMonthlyLimit": { "type": "integer" },
+        "lowCreditAlertThreshold": { "type": "integer" },
+        "criticalCreditAlertThreshold": { "type": "integer" },
+        "emailNotificationsEnabled": { "type": "boolean" },
+        "webhookFailureAlertsEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 180 }
+      },
+      "required": ["brandName", "maintenanceMode", "registrationsOpen", "globalAIEnabled", "salesAgentEnabled", "assistantEnabled", "defaultDailyAIReplyLimit", "assistantDailyLimit", "assistantMonthlyLimit"]
+    },
+    "PageAdminOverrides": {
+      "title": "PageAdminOverrides",
+      "description": "Per-page emergency AI kill-switch state controlled by Super Admins.",
+      "type": "object",
+      "properties": {
+        "disabledPages": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["disabledPages"]
+    },
+    "AIProviderSettings": {
+      "title": "AIProviderSettings",
+      "description": "Server-controlled AI provider settings (OpenAI, Groq, or Gemini). Zero API keys stored here.",
+      "type": "object",
+      "properties": {
+        "activeProvider": { "type": "string", "enum": ["openai", "groq", "gemini"] },
+        "fallbackEnabled": { "type": "boolean" },
+        "fallbackProvider": { "type": "string", "enum": ["openai", "groq", "gemini", "none"] },
+        "openaiModel": { "type": "string", "maxLength": 100 },
+        "groqModel": { "type": "string", "maxLength": 100 },
+        "geminiModel": { "type": "string", "maxLength": 100 },
+        "maxOutputTokens": { "type": "integer" },
+        "temperature": { "type": ["number", "null"] },
+        "timeoutMs": { "type": "integer" },
+        "maxRetries": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "maxLength": 180 }
+      },
+      "required": ["activeProvider", "fallbackEnabled", "fallbackProvider", "openaiModel", "groqModel", "geminiModel", "maxOutputTokens", "timeoutMs", "maxRetries"]
+    },
+    "AIUsageRecord": {
+      "title": "AIUsageRecord",
+      "description": "Token usage and estimated API cost analytics record, strictly separate from internal SaaS credits.",
+      "type": "object",
+      "properties": {
+        "usageId": { "type": "string", "maxLength": 128 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "conversationId": { "type": "string", "maxLength": 128 },
+        "requestId": { "type": "string", "maxLength": 160 },
+        "provider": { "type": "string", "enum": ["openai", "groq", "gemini"] },
+        "model": { "type": "string", "maxLength": 100 },
+        "purpose": { "type": "string", "enum": ["messenger_reply", "comment_reply", "dashboard_reply", "knowledge_ingest", "saas_assistant"] },
+        "inputTokens": { "type": "integer" },
+        "outputTokens": { "type": "integer" },
+        "totalTokens": { "type": "integer" },
+        "estimatedCostUsd": { "type": ["number", "null"] },
+        "latencyMs": { "type": "integer" },
+        "ok": { "type": "boolean" },
+        "errorCode": { "type": "string", "maxLength": 64 },
+        "errorMessage": { "type": "string", "maxLength": 500 },
+        "fallbackUsed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["usageId", "tenantId", "provider", "model", "purpose", "inputTokens", "outputTokens", "totalTokens", "ok", "createdAt"]
+    },
+    "SupportChatMessage": {
+      "title": "SupportChatMessage",
+      "description": "Isolated SaaS AI Help Assistant message scoped under /tenants/{tenantId}/supportChats/{chatId}/messages/{messageId}.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "text": { "type": "string", "maxLength": 4000 },
+        "toolsUsed": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["messageId", "tenantId", "ownerId", "role", "text", "createdAt"]
+    },
+    "AssistantUsageRecord": {
+      "title": "AssistantUsageRecord",
+      "description": "SaaS AI Help Assistant daily/monthly quota usage record (never touches Messenger credits).",
+      "type": "object",
+      "properties": {
+        "usageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "model": { "type": "string", "maxLength": 100 },
+        "requestId": { "type": "string", "maxLength": 160 },
+        "inputTokens": { "type": "integer" },
+        "outputTokens": { "type": "integer" },
+        "totalTokens": { "type": "integer" },
+        "latencyMs": { "type": "integer" },
+        "ok": { "type": "boolean" },
+        "errorCode": { "type": "string", "maxLength": 64 },
+        "toolsUsed": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["usageId", "tenantId", "ownerId", "model", "totalTokens", "ok", "createdAt"]
+    },
+    "SupportRequestTicket": {
+      "title": "SupportRequestTicket",
+      "description": "Human support or plan upgrade escalation ticket submitted by SaaS AI Help Assistant and triaged in Super Admin.",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "businessName": { "type": "string", "maxLength": 140 },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 180 },
+        "type": { "type": "string", "enum": ["human_support", "plan_upgrade"] },
+        "subject": { "type": "string", "maxLength": 180 },
+        "details": { "type": "string", "maxLength": 1200 },
+        "desiredPackageId": { "type": "string", "maxLength": 80 },
+        "urgency": { "type": "string", "enum": ["normal", "high"] },
+        "status": { "type": "string", "enum": ["open", "in_progress", "resolved"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "handledBy": { "type": "string", "maxLength": 180 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketId", "tenantId", "ownerId", "businessName", "type", "subject", "details", "urgency", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorized platform administrators."
+    },
+    "/metaSecrets/{secretId}": {
+      "description": "Reserved server-only encrypted Meta token vault (client access strictly denied)."
+    },
+    "/facebookPageDirectory/{pageId}": {
+      "description": "Reserved server-only pageId-to-tenantId lookup index for Phase 5 webhook routing (client access strictly denied)."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Individual user profile linked to a single tenantId."
+    },
+    "/tenants/{tenantId}": {
+      "schema": { "$ref": "#/entities/TenantProfile" },
+      "description": "Root multi-tenant business profile."
+    },
+    "/tenants/{tenantId}/facebookPages/{pageId}": {
+      "schema": { "$ref": "#/entities/FacebookPage" },
+      "description": "Tenant connected Facebook Page metadata (zero plaintext or encrypted tokens stored here)."
+    },
+    "/tenants/{tenantId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/ProductItem" },
+      "description": "Tenant product catalog items with private owner-only costPrice."
+    },
+    "/tenants/{tenantId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Tenant customer orders containing PII (owner-only)."
+    },
+    "/tenants/{tenantId}/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/ConnectedChannel" },
+      "description": "Tenant connected channel status metadata."
+    },
+    "/tenants/{tenantId}/faqs/{faqId}": {
+      "schema": { "$ref": "#/entities/TenantFAQItem" },
+      "description": "Tenant frequently asked questions for AI knowledge base."
+    },
+    "/tenants/{tenantId}/knowledgeBase/business": {
+      "schema": { "$ref": "#/entities/KnowledgeBaseDoc" },
+      "description": "Business name, description, address, contact phone, and operating hours."
+    },
+    "/tenants/{tenantId}/knowledgeBase/delivery": {
+      "schema": { "$ref": "#/entities/KnowledgeBaseDoc" },
+      "description": "Delivery locations, time, charges info, and courier details."
+    },
+    "/tenants/{tenantId}/knowledgeBase/returnPolicy": {
+      "schema": { "$ref": "#/entities/KnowledgeBaseDoc" },
+      "description": "Return conditions, refund policy, and exchange policy."
+    },
+    "/tenants/{tenantId}/knowledgeBase/paymentMethods": {
+      "schema": { "$ref": "#/entities/KnowledgeBaseDoc" },
+      "description": "Accepted payment methods and notes."
+    },
+    "/tenants/{tenantId}/knowledgeBase/aiInstructions": {
+      "schema": { "$ref": "#/entities/KnowledgeBaseDoc" },
+      "description": "Additional custom rules and instructions for future AI sales agent."
+    },
+    "/tenants/{tenantId}/settings/general": {
+      "schema": { "$ref": "#/entities/TenantGeneralSettings" },
+      "description": "Tenant editable business general settings."
+    },
+    "/tenants/{tenantId}/settings/delivery": {
+      "schema": { "$ref": "#/entities/DeliverySettings" },
+      "description": "Tenant delivery charges configuration."
+    },
+    "/tenants/{tenantId}/settings/aiPersonality": {
+      "schema": { "$ref": "#/entities/AIPersonalitySettings" },
+      "description": "Tenant AI personality configuration."
+    },
+    "/tenants/{tenantId}/settings/aiAgent": {
+      "schema": { "$ref": "#/entities/AIAgentConfig" },
+      "description": "Tenant AI sales agent configuration."
+    },
+    "/tenants/{tenantId}/settings/knowledgeBase": {
+      "schema": { "$ref": "#/entities/KnowledgeBaseData" },
+      "description": "Legacy tenant business policy and FAQ knowledge base."
+    },
+    "/tenants/{tenantId}/stats/overview": {
+      "schema": { "$ref": "#/entities/TenantOverviewStats" },
+      "description": "Tenant dashboard overview counters with protected credit balance."
+    },
+    "/tenants/{tenantId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/Conversation" },
+      "description": "Tenant-isolated Facebook Messenger conversation history and 30-min human takeover state."
+    },
+    "/tenants/{tenantId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ConversationMessage" },
+      "description": "Individual messages inside a tenant Messenger conversation."
+    },
+    "/tenants/{tenantId}/webhookEvents/{eventId}": {
+      "description": "Server-only webhook deduplication records (client access strictly denied)."
+    },
+    "/tenants/{tenantId}/commentAutomations/{automationId}": {
+      "schema": { "$ref": "#/entities/CommentAutomation" },
+      "description": "Tenant Facebook comment-to-inbox automation configurations."
+    },
+    "/tenants/{tenantId}/processedComments/{commentId}": {
+      "description": "Server-only comment deduplication records (client access strictly denied)."
+    },
+    "/tenants/{tenantId}/commentLogs/{logId}": {
+      "description": "Owner read-only comment automation activity logs written by webhook backend."
+    },
+    "/tenants/{tenantId}/settings/courier": {
+      "schema": { "$ref": "#/entities/CourierSettings" },
+      "description": "Non-secret per-tenant Steadfast Courier metadata (no raw or encrypted API keys)."
+    },
+    "/tenants/{tenantId}/billing/credits": {
+      "schema": { "$ref": "#/entities/TenantCreditBalance" },
+      "description": "Tenant-isolated credit balance (owner/admin read-only, server transaction write-only)."
+    },
+    "/tenants/{tenantId}/creditTransactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/CreditTransaction" },
+      "description": "Immutable credit ledger history (owner/admin read-only, server transaction write-only)."
+    },
+    "/tenants/{tenantId}/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentRecord" },
+      "description": "Server-verified UddoktaPay and bKash payment records (owner/admin read-only, server write-only)."
+    },
+    "/tenants/{tenantId}/creditReconciliation/{recId}": {
+      "description": "Server-only reconciliation queue for delivered AI replies needing retry deduction (client access denied)."
+    },
+    "/paymentDirectory/{paymentReference}": {
+      "description": "Server-only paymentReference-to-tenant lookup index for webhook verification (client access denied)."
+    },
+    "/systemConfig/creditPackages": {
+      "description": "Server-controlled configurable credit packages catalog (client write strictly denied)."
+    },
+    "/systemConfig/platformSettings": {
+      "schema": { "$ref": "#/entities/PlatformSystemSettings" },
+      "description": "Server-controlled global SaaS operational settings (Super Admin read-only, server write-only)."
+    },
+    "/systemConfig/pageAIOverrides": {
+      "schema": { "$ref": "#/entities/PageAdminOverrides" },
+      "description": "Server-controlled per-page emergency AI kill-switch map (Super Admin read-only, server write-only)."
+    },
+    "/tenants/{tenantId}/aiUsage/{usageId}": {
+      "schema": { "$ref": "#/entities/AIUsageRecord" },
+      "description": "Per-tenant AI token usage and estimated cost analytics (owner/admin read-only, server write-only; separate from SaaS credits)."
+    },
+    "/systemConfig/aiProviderSettings": {
+      "schema": { "$ref": "#/entities/AIProviderSettings" },
+      "description": "Server-controlled AI provider routing and model configuration (Super Admin read-only, server write-only; zero API keys)."
+    },
+    "/systemConfig/creditPricing": {
+      "description": "Admin-configurable AI credit pricing rates for Sales Agent and AI Assistant (Super Admin read-only, server write-only)."
+    },
+    "/systemConfigSecrets/platformApis": {
+      "description": "Server-only AES-256-GCM encrypted platform API credentials vault (client read/write strictly denied)."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable Super Admin audit trail records (Super Admin read-only, server write-only)."
+    },
+    "/supportRequests/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportRequestTicket" },
+      "description": "Top-level Super Admin queue for human support and plan upgrade requests (Super Admin read-only, server write-only)."
+    },
+    "/tenants/{tenantId}/supportChats/{chatId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/SupportChatMessage" },
+      "description": "Isolated SaaS AI Help Assistant conversation messages per tenant (owner/admin read-only, server write-only)."
+    },
+    "/tenants/{tenantId}/assistantUsage/{usageId}": {
+      "schema": { "$ref": "#/entities/AssistantUsageRecord" },
+      "description": "SaaS AI Help Assistant quota tracking records per tenant (owner/admin read-only, server write-only)."
+    },
+    "/tenants/{tenantId}/supportRequests/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportRequestTicket" },
+      "description": "Tenant-scoped view of submitted human support and plan upgrade tickets (owner/admin read-only, server write-only)."
+    }
+  }
+}

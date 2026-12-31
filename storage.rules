@@ -1,0 +1,38 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isVerifiedTenantOwner(tenantId) {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.uid == tenantId
+        && tenantId.matches('^[a-zA-Z0-9_\\-]{1,128}$');
+    }
+
+    function isValidProductImage() {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType in ['image/jpeg', 'image/png', 'image/webp'];
+    }
+
+    // Tenant-isolated product image storage: tenants/{tenantId}/products/{productId}/{fileName}
+    match /tenants/{tenantId}/products/{productId}/{fileName} {
+      allow read: if request.auth != null
+        && request.auth.uid == tenantId
+        && productId.matches('^[a-zA-Z0-9_\\-]{1,128}$');
+
+      allow create, update: if isVerifiedTenantOwner(tenantId)
+        && productId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && fileName.size() <= 160
+        && isValidProductImage();
+
+      allow delete: if isVerifiedTenantOwner(tenantId)
+        && productId.matches('^[a-zA-Z0-9_\\-]{1,128}$');
+    }
+  }
+}

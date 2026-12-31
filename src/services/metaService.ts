@@ -1,0 +1,233 @@
+import { type User } from 'firebase/auth';
+import { collection, getDocs, limit, query, where } from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType, withFirestoreRetry } from '../lib/firebase';
+import type {
+  ConnectedFacebookPage,
+  FacebookConnectionStatus,
+  MetaAvailablePagesResponse,
+  MetaConfigStatus,
+} from '../types/meta';
+
+async function getBearerHeaders(user: User): Promise<Record<string, string>> {
+  const token = await user.getIdToken();
+  return {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+}
+
+function toIsoString(val: unknown): string {
+  if (val && typeof val === 'object' && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate().toISOString();
+  }
+  if (typeof val === 'string') return val;
+  return '';
+}
+
+function normalizeStatus(val: unknown): FacebookConnectionStatus {
+  const allowed: FacebookConnectionStatus[] = [
+    'Connected',
+    'Token Expired',
+    'Reauthorization Required',
+    'Permission Missing',
+    'Disconnected',
+  ];
+  return typeof val === 'string' && allowed.includes(val as FacebookConnectionStatus)
+    ? (val as FacebookConnectionStatus)
+    : 'Reauthorization Required';
+}
+
+export async function fetchMetaConfigStatus(user: User): Promise<MetaConfigStatus> {
+  const headers = await getBearerHeaders(user);
+  const resp = await fetch('/api/meta/config-status', {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  const data = (await resp.json()) as MetaConfigStatus & { error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || 'Meta কনফিগারেশন স্ট্যাটাস লোড করা যায়নি।');
+  }
+  return data;
+}
+
+export async function startMetaOAuthFlow(user: User): Promise<string> {
+  const headers = await getBearerHeaders(user);
+  const resp = await fetch('/api/meta/oauth/start', {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  const data = (await resp.json()) as { url?: string; error?: string };
+  if (!resp.ok || !data.url) {
+    throw new Error(data.error || 'Facebook OAuth শুরু করা যায়নি।');
+  }
+  return data.url;
+}
+
+export async function fetchAvailableMetaPages(user: User): Promise<MetaAvailablePagesResponse> {
+  const headers = await getBearerHeaders(user);
+  const resp = await fetch('/api/meta/pages', {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  const data = (await resp.json()) as MetaAvailablePagesResponse & { error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || 'পাওয়া Facebook পেজগুলো লোড করা যায়নি।');
+  }
+  return data;
+}
+
+export async function connectSelectedMetaPages(
+  user: User,
+  pageIds: string[]
+): Promise<{
+  ok: boolean;
+  connected: ConnectedFacebookPage[];
+  errors: Array<{ pageId: string; error: string }>;
+}> {
+  const headers = await getBearerHeaders(user);
+  const resp = await fetch('/api/meta/pages/connect', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ pageIds }),
+  });
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    connected?: ConnectedFacebookPage[];
+    errors?: Array<{ pageId: string; error: string }>;
+    error?: string;
+  };
+  if (!resp.ok && (!data.connected || data.connected.length === 0)) {
+    throw new Error(data.error || data.errors?.[0]?.error || 'Facebook পেজ সংযোগ ব্যর্থ হয়েছে।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    connected: Array.isArray(data.connected) ? data.connected : [],
+    errors: Array.isArray(data.errors) ? data.errors : [],
+  };
+}
+
+export async function fetchMetaPagesStatusFromServer(
+  user: User
+): Promise<{ pages: ConnectedFacebookPage[]; config: MetaConfigStatus }> {
+  const headers = await getBearerHeaders(user);
+  const resp = await fetch('/api/meta/pages/status', {
+    method: 'GET',
+    headers,
+    credentials: 'include',
+  });
+  const data = (await resp.json()) as {
+    pages?: ConnectedFacebookPage[];
+    config?: MetaConfigStatus;
+    error?: string;
+  };
+  if (!resp.ok || !data.config) {
+    throw new Error(data.error || 'সংযুক্ত Facebook পেজের তথ্য লোড করা যায়নি।');
+  }
+  return {
+    pages: Array.isArray(data.pages) ? data.pages : [],
+    config: data.config,
+  };
+}
+
+export async function validateMetaPageToken(
+  user: User,
+  pageId: string
+): Promise<{ ok: boolean; message: string; page: ConnectedFacebookPage | null }> {
+  const headers = await getBearerHeaders(user);
+  const resp = await fetch('/api/meta/pages/validate-token', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ pageId }),
+  });
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    message?: string;
+    page?: ConnectedFacebookPage | null;
+    error?: string;
+  };
+  if (!resp.ok && !data.page) {
+    throw new Error(data.error || 'টোকেন যাচাই করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    message: data.message || data.error || '',
+    page: data.page || null,
+  };
+}
+
+export async function disconnectMetaPage(
+  user: User,
+  pageId: string
+): Promise<{ ok: boolean; message: string; page: ConnectedFacebookPage | null }> {
+  const headers = await getBearerHeaders(user);
+  const resp = await fetch('/api/meta/pages/disconnect', {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify({ pageId }),
+  });
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    message?: string;
+    page?: ConnectedFacebookPage | null;
+    error?: string;
+  };
+  if (!resp.ok) {
+    throw new Error(data.error || 'পেজ ডিসকানেক্ট করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    message: data.message || 'পেজ ডিসকানেক্ট করা হয়েছে।',
+    page: data.page || null,
+  };
+}
+
+/**
+ * Reads non-secret connected Facebook Page metadata directly from Firestore
+ * `tenants/{tenantId}/facebookPages` scoped strictly to the tenant owner.
+ */
+export async function listConnectedFacebookPagesFromFirestore(
+  tenantId: string
+): Promise<ConnectedFacebookPage[]> {
+  const safeTenantId = tenantId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `tenants/${safeTenantId}/facebookPages`;
+  try {
+    const q = query(
+      collection(db, 'tenants', safeTenantId, 'facebookPages'),
+      where('ownerId', '==', safeTenantId),
+      limit(50)
+    );
+    const snap = await withFirestoreRetry(() => getDocs(q));
+    const list: ConnectedFacebookPage[] = [];
+    snap.forEach((docSnap) => {
+      const d = docSnap.data();
+      list.push({
+        pageId: String(d.pageId || docSnap.id),
+        pageName: String(d.pageName || 'Facebook Page'),
+        pagePicture: String(d.pagePicture || ''),
+        pageCategory: String(d.pageCategory || 'Facebook Page'),
+        tenantId: String(d.tenantId || safeTenantId),
+        connectedBy: String(d.connectedBy || ''),
+        connectionStatus: normalizeStatus(d.connectionStatus),
+        grantedPermissions: Array.isArray(d.grantedPermissions)
+          ? d.grantedPermissions.map(String)
+          : [],
+        pageTasks: Array.isArray(d.pageTasks) ? d.pageTasks.map(String) : [],
+        tokenSecretReference: String(d.tokenSecretReference || ''),
+        tokenExpiresAt: String(d.tokenExpiresAt || 'unknown'),
+        lastTokenValidationAt: String(d.lastTokenValidationAt || ''),
+        aiAgentEnabled: false, // Phase 4 strictly keeps AI disabled until Phase 5
+        connectedAt: toIsoString(d.connectedAt),
+        updatedAt: toIsoString(d.updatedAt),
+      });
+    });
+    return list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}

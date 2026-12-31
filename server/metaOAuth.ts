@@ -1,0 +1,691 @@
+import crypto from 'node:crypto';
+import {
+  constantTimeEqualHex,
+  hmacSha256Hex,
+  isEncryptionKeyConfigured,
+  sha256Hex,
+} from './metaCrypto.ts';
+import { getPlatformCredential } from './platformSecretsVault.ts';
+import { getEncryptionKeyEnv, getRuntimeAppUrl } from './envConfig.ts';
+
+export const META_STATE_COOKIE_NAME = 'meta_oauth_state_nonce';
+export const META_CALLBACK_PATH = '/api/meta/oauth/callback';
+
+export const REQUIRED_META_PERMISSIONS = [
+  'public_profile',
+  'pages_show_list',
+  'pages_read_engagement',
+  'pages_manage_metadata',
+  'pages_messaging',
+] as const;
+
+export const REQUIRED_PAGE_TASKS = ['MANAGE', 'CREATE_CONTENT', 'MODERATE', 'MESSAGING'];
+
+const STATE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const MAX_PENDING_STATES = 1000;
+const SELECTION_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const MAX_PENDING_SELECTIONS = 500;
+
+export interface PendingOAuthState {
+  nonceHash: string;
+  hmac: string;
+  uid: string;
+  tenantId: string;
+  email: string;
+  expiresAt: number;
+}
+
+export interface PendingMetaPageCandidate {
+  pageId: string;
+  pageName: string;
+  pagePicture: string;
+  pageCategory: string;
+  pageTasks: string[];
+  accessToken: string; // STRICTLY SERVER-ONLY — never serialized to browser
+  grantedPermissions: string[];
+  declinedPermissions: string[];
+}
+
+export interface PendingSelectionBundle {
+  uid: string;
+  tenantId: string;
+  grantedPermissions: string[];
+  declinedPermissions: string[];
+  missingPermissions: string[];
+  pages: PendingMetaPageCandidate[];
+  createdAt: number;
+  expiresAt: number;
+}
+
+const globalStore = globalThis as typeof globalThis & {
+  __metaOAuthPendingStates?: Map<string, PendingOAuthState>;
+  __metaPendingSelections?: Map<string, PendingSelectionBundle>;
+  __metaFallbackStateSecret?: string;
+};
+
+const pendingStates = (globalStore.__metaOAuthPendingStates ??= new Map());
+const pendingSelections = (globalStore.__metaPendingSelections ??= new Map());
+
+function getStateSecret(): string {
+  const configured = getPlatformCredential('META_OAUTH_STATE_SECRET');
+  if (configured.length >= 16) return configured;
+  const encKey = getEncryptionKeyEnv();
+  if (encKey.length >= 16) {
+    return sha256Hex(`meta_oauth_state:${encKey}`);
+  }
+  const appSecret = getPlatformCredential('META_APP_SECRET');
+  if (appSecret.length >= 16) {
+    return sha256Hex(`meta_oauth_state:${appSecret}`);
+  }
+  if (!globalStore.__metaFallbackStateSecret) {
+    globalStore.__metaFallbackStateSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return globalStore.__metaFallbackStateSecret;
+}
+
+export function getAppUrl(): string {
+  return getRuntimeAppUrl();
+}
+
+export function getExpectedOrigin(): string {
+  try {
+    return new URL(getAppUrl()).origin;
+  } catch {
+    return 'http://localhost:3000';
+  }
+}
+
+export function getMetaGraphApiVersion(): string {
+  const raw = getPlatformCredential('META_GRAPH_API_VERSION') || 'v22.0';
+  return /^v\d{1,2}\.\d$/.test(raw) ? raw : 'v22.0';
+}
+
+export function getMetaRedirectUri(): string {
+  const custom = getPlatformCredential('META_REDIRECT_URI');
+  if (custom) {
+    try {
+      const parsed = new URL(custom);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return custom;
+      }
+    } catch {
+      // Fall back to APP_URL derived callback URI
+    }
+  }
+  return `${getAppUrl()}${META_CALLBACK_PATH}`;
+}
+
+export function getMetaConfigStatus() {
+  const appId = getPlatformCredential('META_APP_ID');
+  const appSecret = getPlatformCredential('META_APP_SECRET');
+  const encryptionReady = isEncryptionKeyConfigured();
+  const missing: string[] = [];
+  if (!appId) missing.push('META_APP_ID');
+  if (!appSecret) missing.push('META_APP_SECRET');
+  if (!encryptionReady) missing.push('TOKEN_ENCRYPTION_KEY');
+
+  return {
+    configured: Boolean(appId && appSecret),
+    encryptionReady,
+    readyToConnect: Boolean(appId && appSecret && encryptionReady),
+    graphApiVersion: getMetaGraphApiVersion(),
+    redirectUri: getMetaRedirectUri(),
+    requiredPermissions: [...REQUIRED_META_PERMISSIONS],
+    missingEnvVars: missing,
+  };
+}
+
+export function getMetaAppCredentials(): { appId: string; appSecret: string } | null {
+  const appId = getPlatformCredential('META_APP_ID');
+  const appSecret = getPlatformCredential('META_APP_SECRET');
+  if (!appId || !appSecret) return null;
+  return { appId, appSecret };
+}
+
+const consumedStateHashes = new Map<string, number>();
+
+export function createMetaOAuthState(user: {
+  uid: string;
+  tenantId: string;
+  email: string;
+}): { state: string; nonce: string } {
+  const now = Date.now();
+  for (const [key, entry] of pendingStates.entries()) {
+    if (entry.expiresAt <= now) pendingStates.delete(key);
+  }
+  for (const [k, exp] of consumedStateHashes.entries()) {
+    if (exp <= now) consumedStateHashes.delete(k);
+  }
+  while (pendingStates.size >= MAX_PENDING_STATES) {
+    const oldest = pendingStates.keys().next().value;
+    if (!oldest) break;
+    pendingStates.delete(oldest);
+  }
+
+  const nonce = crypto.randomBytes(32).toString('hex');
+  const nonceHash = sha256Hex(nonce);
+  const expiresAt = now + STATE_TTL_MS;
+  const payloadObj = {
+    jti: crypto.randomBytes(16).toString('hex'),
+    nh: nonceHash,
+    uid: user.uid,
+    tid: user.tenantId,
+    em: user.email,
+    exp: expiresAt,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = hmacSha256Hex(payloadB64, getStateSecret());
+  const state = `${payloadB64}.${sig}`;
+
+  pendingStates.set(state, {
+    nonceHash,
+    hmac: sig,
+    uid: user.uid,
+    tenantId: user.tenantId,
+    email: user.email,
+    expiresAt,
+  });
+
+  return { state, nonce };
+}
+
+export function consumeMetaOAuthState(
+  incomingState: string | undefined,
+  cookieNonce: string | undefined
+): { uid: string; tenantId: string; email: string } | null {
+  if (!incomingState || !cookieNonce) return null;
+  const now = Date.now();
+  const actualNonceHash = sha256Hex(cookieNonce);
+
+  // Fast path: single-use check against warm instance cache
+  const entry = pendingStates.get(incomingState);
+  if (entry) {
+    pendingStates.delete(incomingState);
+    consumedStateHashes.set(sha256Hex(incomingState), entry.expiresAt);
+    if (entry.expiresAt <= now) return null;
+    if (!constantTimeEqualHex(entry.nonceHash, actualNonceHash)) return null;
+    return { uid: entry.uid, tenantId: entry.tenantId, email: entry.email };
+  }
+
+  // Stateless HMAC verification path (handles Vercel multi-instance OAuth redirects safely)
+  const stateHash = sha256Hex(incomingState);
+  if (consumedStateHashes.has(stateHash)) return null;
+  const dotIdx = incomingState.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === incomingState.length - 1) return null;
+  const payloadB64 = incomingState.slice(0, dotIdx);
+  const sigHex = incomingState.slice(dotIdx + 1);
+  if (!/^[0-9a-f]{64}$/.test(sigHex)) return null;
+
+  const expectedSig = hmacSha256Hex(payloadB64, getStateSecret());
+  if (!constantTimeEqualHex(sigHex, expectedSig)) return null;
+
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      nh?: string;
+      uid?: string;
+      tid?: string;
+      em?: string;
+      exp?: number;
+    };
+    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp <= now) return null;
+    if (!parsed.nh || !parsed.uid || !parsed.tid) return null;
+    if (!constantTimeEqualHex(parsed.nh, actualNonceHash)) return null;
+    consumedStateHashes.set(stateHash, parsed.exp);
+    return { uid: parsed.uid, tenantId: parsed.tid, email: parsed.em || '' };
+  } catch {
+    return null;
+  }
+}
+
+export function buildMetaAuthorizeUrl(state: string): string | null {
+  const creds = getMetaAppCredentials();
+  if (!creds) return null;
+  const version = getMetaGraphApiVersion();
+  const params = new URLSearchParams({
+    client_id: creds.appId,
+    redirect_uri: getMetaRedirectUri(),
+    response_type: 'code',
+    scope: REQUIRED_META_PERMISSIONS.join(','),
+    state,
+    auth_type: 'rerequest',
+  });
+  return `https://www.facebook.com/${version}/dialog/oauth?${params.toString()}`;
+}
+
+export function savePendingSelection(bundle: Omit<PendingSelectionBundle, 'createdAt' | 'expiresAt'>): void {
+  const now = Date.now();
+  for (const [key, entry] of pendingSelections.entries()) {
+    if (entry.expiresAt <= now) pendingSelections.delete(key);
+  }
+  while (pendingSelections.size >= MAX_PENDING_SELECTIONS) {
+    const oldest = pendingSelections.keys().next().value;
+    if (!oldest) break;
+    pendingSelections.delete(oldest);
+  }
+  pendingSelections.set(`${bundle.tenantId}:${bundle.uid}`, {
+    ...bundle,
+    createdAt: now,
+    expiresAt: now + SELECTION_TTL_MS,
+  });
+}
+
+export function getPendingSelection(tenantId: string, uid: string): PendingSelectionBundle | null {
+  const key = `${tenantId}:${uid}`;
+  const entry = pendingSelections.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    pendingSelections.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+export function clearPendingSelection(tenantId: string, uid: string): void {
+  pendingSelections.delete(`${tenantId}:${uid}`);
+}
+
+export function renderMetaCallbackHtml(success: boolean, errorMessage?: string): string {
+  const payload = success
+    ? { type: 'META_OAUTH_SUCCESS' }
+    : { type: 'META_OAUTH_ERROR', error: errorMessage || 'Facebook সংযোগ সম্পন্ন করা যায়নি।' };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const heading = success ? 'Facebook অ্যাকাউন্ট যাচাই সম্পন্ন' : 'সংযোগ সম্পন্ন হয়নি';
+  const bodyText = success
+    ? 'এই উইন্ডোটি স্বয়ংক্রিয়ভাবে বন্ধ হয়ে যাবে। আপনি SalesPilot AI ড্যাশবোর্ডে ফিরে যাচ্ছেন...'
+    : (errorMessage || 'অনুগ্রহ করে এই উইন্ডোটি বন্ধ করে আবার চেষ্টা করুন।').replace(/[<>]/g, '');
+
+  return `<!doctype html>
+<html lang="bn">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>SalesPilot AI — Facebook OAuth</title>
+    <style>
+      body { font-family: system-ui, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #F7F7F8; color: #111827; padding: 24px; text-align: center; }
+      .card { background: #fff; border: 1px solid #E5E7EB; border-radius: 16px; padding: 28px; max-width: 420px; box-shadow: 0 8px 24px rgba(0,0,0,0.06); }
+      h1 { font-size: 18px; margin: 0 0 8px; }
+      p { font-size: 14px; color: #4B5563; line-height: 1.6; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>${heading}</h1>
+      <p>${bodyText}</p>
+    </div>
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        if (window.opener) {
+          window.opener.postMessage(msg, window.location.origin);
+          setTimeout(function () { window.close(); }, 300);
+        } else {
+          window.location.href = '/dashboard/pages';
+        }
+      })();
+    </script>
+  </body>
+</html>`;
+}
+
+export interface MetaGraphErrorShape {
+  message?: string;
+  type?: string;
+  code?: number;
+  error_subcode?: number;
+}
+
+export function mapMetaErrorToBengali(
+  err: MetaGraphErrorShape | undefined,
+  fallback = 'Meta সার্ভারের সাথে যোগাযোগ করতে সমস্যা হয়েছে। আবার চেষ্টা করুন।'
+): { status: number; message: string; connectionStatus?: 'Token Expired' | 'Reauthorization Required' | 'Permission Missing' } {
+  if (!err) return { status: 500, message: fallback };
+  const code = err.code;
+  const subcode = err.error_subcode;
+
+  if (code === 190) {
+    if (subcode === 463 || subcode === 467) {
+      return {
+        status: 401,
+        message: 'Facebook টোকেনের মেয়াদ শেষ হয়ে গেছে বা বাতিল হয়েছে। অনুগ্রহ করে পুনরায় সংযোগ করুন।',
+        connectionStatus: 'Token Expired',
+      };
+    }
+    return {
+      status: 401,
+      message: 'Facebook অ্যাকাউন্ট পুনরায় অনুমোদন (Reauthorization) করা প্রয়োজন।',
+      connectionStatus: 'Reauthorization Required',
+    };
+  }
+  if (code === 10 || code === 200 || code === 299) {
+    return {
+      status: 403,
+      message: 'প্রয়োজনীয় Facebook পেজ পারমিশন পাওয়া যায়নি। অনুগ্রহ করে সকল পারমিশন অনুমোদন করুন।',
+      connectionStatus: 'Permission Missing',
+    };
+  }
+  if (code === 4 || code === 17 || code === 32 || code === 613) {
+    return {
+      status: 429,
+      message: 'Meta API রিকোয়েস্ট সীমা সাময়িকভাবে পূর্ণ হয়েছে। কয়েক মিনিট পর আবার চেষ্টা করুন।',
+    };
+  }
+  if (code === 100) {
+    return {
+      status: 400,
+      message: 'অবৈধ অথরাইজেশন কোড বা Meta প্যারামিটার। পুনরায় সংযোগ প্রক্রিয়া শুরু করুন।',
+    };
+  }
+  return { status: 400, message: fallback };
+}
+
+function graphBaseUrl(): string {
+  return `https://graph.facebook.com/${getMetaGraphApiVersion()}`;
+}
+
+export async function exchangeCodeForLongLivedUserToken(code: string): Promise<{
+  userAccessToken: string;
+  expiresInSec?: number;
+}> {
+  const creds = getMetaAppCredentials();
+  if (!creds) throw new Error('META_CREDENTIALS_MISSING');
+
+  // Step 1: Exchange authorization code for short-lived User Access Token
+  const shortParams = new URLSearchParams({
+    client_id: creds.appId,
+    client_secret: creds.appSecret,
+    redirect_uri: getMetaRedirectUri(),
+    code,
+  });
+  const shortResp = await fetch(`${graphBaseUrl()}/oauth/access_token?${shortParams.toString()}`);
+  const shortJson = (await shortResp.json()) as {
+    access_token?: string;
+    expires_in?: number;
+    error?: MetaGraphErrorShape;
+  };
+  if (!shortResp.ok || !shortJson.access_token) {
+    const mapped = mapMetaErrorToBengali(
+      shortJson.error,
+      'Facebook অথরাইজেশন কোড বিনিময় ব্যর্থ হয়েছে।'
+    );
+    throw Object.assign(new Error(mapped.message), { metaStatus: mapped.status });
+  }
+
+  // Step 2: Upgrade to long-lived User Access Token where supported
+  try {
+    const longParams = new URLSearchParams({
+      grant_type: 'fb_exchange_token',
+      client_id: creds.appId,
+      client_secret: creds.appSecret,
+      fb_exchange_token: shortJson.access_token,
+    });
+    const longResp = await fetch(`${graphBaseUrl()}/oauth/access_token?${longParams.toString()}`);
+    const longJson = (await longResp.json()) as {
+      access_token?: string;
+      expires_in?: number;
+    };
+    if (longResp.ok && longJson.access_token) {
+      return {
+        userAccessToken: longJson.access_token,
+        expiresInSec: typeof longJson.expires_in === 'number' ? longJson.expires_in : undefined,
+      };
+    }
+  } catch {
+    // Fall back safely to short-lived token if long-lived exchange endpoint is unavailable
+  }
+
+  return {
+    userAccessToken: shortJson.access_token,
+    expiresInSec: typeof shortJson.expires_in === 'number' ? shortJson.expires_in : undefined,
+  };
+}
+
+export async function fetchUserPermissions(userAccessToken: string): Promise<{
+  granted: string[];
+  declined: string[];
+  missing: string[];
+}> {
+  const resp = await fetch(
+    `${graphBaseUrl()}/me/permissions?access_token=${encodeURIComponent(userAccessToken)}`
+  );
+  const data = (await resp.json()) as {
+    data?: Array<{ permission?: string; status?: string }>;
+    error?: MetaGraphErrorShape;
+  };
+  if (!resp.ok) {
+    const mapped = mapMetaErrorToBengali(data.error, 'পারমিশন যাচাই করা যায়নি।');
+    throw Object.assign(new Error(mapped.message), { metaStatus: mapped.status });
+  }
+
+  const granted: string[] = [];
+  const declined: string[] = [];
+  for (const row of data.data || []) {
+    if (!row.permission) continue;
+    if (row.status === 'granted') granted.push(row.permission);
+    else if (row.status === 'declined') declined.push(row.permission);
+  }
+  const missing = REQUIRED_META_PERMISSIONS.filter((p) => !granted.includes(p));
+  return { granted, declined, missing };
+}
+
+export async function fetchManagedFacebookPages(
+  userAccessToken: string,
+  grantedPermissions: string[],
+  declinedPermissions: string[]
+): Promise<PendingMetaPageCandidate[]> {
+  const fields = 'id,name,category,tasks,access_token,picture.type(large){url}';
+  const url = `${graphBaseUrl()}/me/accounts?fields=${encodeURIComponent(fields)}&limit=100&access_token=${encodeURIComponent(
+    userAccessToken
+  )}`;
+  const resp = await fetch(url);
+  const data = (await resp.json()) as {
+    data?: Array<{
+      id?: string;
+      name?: string;
+      category?: string;
+      tasks?: string[];
+      access_token?: string;
+      picture?: { data?: { url?: string } };
+    }>;
+    error?: MetaGraphErrorShape;
+  };
+  if (!resp.ok) {
+    const mapped = mapMetaErrorToBengali(data.error, 'Facebook পেজ তালিকা লোড করা যায়নি।');
+    throw Object.assign(new Error(mapped.message), { metaStatus: mapped.status });
+  }
+
+  const pages: PendingMetaPageCandidate[] = [];
+  for (const row of data.data || []) {
+    if (!row.id || !row.name || !row.access_token) continue;
+    const rawPicture = row.picture?.data?.url || '';
+    const safePicture = rawPicture.startsWith('https://') ? rawPicture : '';
+    pages.push({
+      pageId: String(row.id).replace(/[^0-9a-zA-Z_-]/g, ''),
+      pageName: String(row.name).slice(0, 160),
+      pagePicture: safePicture.slice(0, 800),
+      pageCategory: String(row.category || 'Facebook Page').slice(0, 120),
+      pageTasks: Array.isArray(row.tasks) ? row.tasks.map((t) => String(t).slice(0, 60)) : [],
+      accessToken: row.access_token,
+      grantedPermissions,
+      declinedPermissions,
+    });
+  }
+  return pages;
+}
+
+export interface TokenInspectionResult {
+  valid: boolean;
+  connectionStatus:
+    | 'Connected'
+    | 'Token Expired'
+    | 'Reauthorization Required'
+    | 'Permission Missing';
+  tokenExpiresAt: string;
+  dataAccessExpiresAt: string;
+  grantedPermissions: string[];
+  message: string;
+}
+
+/**
+ * Validates a Page Access Token against Meta's `/debug_token` endpoint (when App credentials
+ * are configured) and falls back to `/{pageId}?fields=id,name` liveness verification.
+ * Stores real expiration metadata without assuming Page tokens never expire.
+ */
+export async function inspectMetaPageToken(
+  pageId: string,
+  pageAccessToken: string,
+  knownGrantedPermissions: string[]
+): Promise<TokenInspectionResult> {
+  const creds = getMetaAppCredentials();
+  const baseMissing = REQUIRED_META_PERMISSIONS.filter((p) => !knownGrantedPermissions.includes(p));
+
+  if (creds) {
+    try {
+      const appAccessToken = `${creds.appId}|${creds.appSecret}`;
+      const dbgParams = new URLSearchParams({
+        input_token: pageAccessToken,
+        access_token: appAccessToken,
+      });
+      const dbgResp = await fetch(`${graphBaseUrl()}/debug_token?${dbgParams.toString()}`);
+      const dbgJson = (await dbgResp.json()) as {
+        data?: {
+          is_valid?: boolean;
+          expires_at?: number;
+          data_access_expires_at?: number;
+          scopes?: string[];
+          error?: MetaGraphErrorShape;
+        };
+      };
+
+      if (dbgResp.ok && dbgJson.data) {
+        const d = dbgJson.data;
+        const scopes = Array.isArray(d.scopes) ? d.scopes : knownGrantedPermissions;
+        const missingScopes = REQUIRED_META_PERMISSIONS.filter((p) => !scopes.includes(p));
+        const tokenExpiresAt =
+          typeof d.expires_at === 'number' && d.expires_at > 0
+            ? new Date(d.expires_at * 1000).toISOString()
+            : d.expires_at === 0
+            ? 'never_reported'
+            : 'unknown';
+        const dataAccessExpiresAt =
+          typeof d.data_access_expires_at === 'number' && d.data_access_expires_at > 0
+            ? new Date(d.data_access_expires_at * 1000).toISOString()
+            : 'unknown';
+
+        if (!d.is_valid) {
+          const mapped = mapMetaErrorToBengali(d.error);
+          return {
+            valid: false,
+            connectionStatus: mapped.connectionStatus || 'Token Expired',
+            tokenExpiresAt,
+            dataAccessExpiresAt,
+            grantedPermissions: scopes,
+            message: mapped.message,
+          };
+        }
+
+        if (missingScopes.length > 0) {
+          return {
+            valid: true,
+            connectionStatus: 'Permission Missing',
+            tokenExpiresAt,
+            dataAccessExpiresAt,
+            grantedPermissions: scopes,
+            message: `কিছু প্রয়োজনীয় পারমিশন অনুপস্থিত: ${missingScopes.join(', ')}`,
+          };
+        }
+
+        return {
+          valid: true,
+          connectionStatus: 'Connected',
+          tokenExpiresAt,
+          dataAccessExpiresAt,
+          grantedPermissions: scopes,
+          message: 'পেজ টোকেন সক্রিয় ও বৈধ আছে।',
+        };
+      }
+    } catch {
+      // Fall through to lightweight /{pageId} verification
+    }
+  }
+
+  try {
+    const checkResp = await fetch(
+      `${graphBaseUrl()}/${encodeURIComponent(pageId)}?fields=id,name&access_token=${encodeURIComponent(
+        pageAccessToken
+      )}`
+    );
+    const checkJson = (await checkResp.json()) as { id?: string; error?: MetaGraphErrorShape };
+    if (!checkResp.ok || !checkJson.id) {
+      const mapped = mapMetaErrorToBengali(checkJson.error);
+      return {
+        valid: false,
+        connectionStatus: mapped.connectionStatus || 'Reauthorization Required',
+        tokenExpiresAt: 'unknown',
+        dataAccessExpiresAt: 'unknown',
+        grantedPermissions: knownGrantedPermissions,
+        message: mapped.message,
+      };
+    }
+
+    if (baseMissing.length > 0) {
+      return {
+        valid: true,
+        connectionStatus: 'Permission Missing',
+        tokenExpiresAt: 'unknown',
+        dataAccessExpiresAt: 'unknown',
+        grantedPermissions: knownGrantedPermissions,
+        message: `কিছু প্রয়োজনীয় পারমিশন অনুপস্থিত: ${baseMissing.join(', ')}`,
+      };
+    }
+
+    return {
+      valid: true,
+      connectionStatus: 'Connected',
+      tokenExpiresAt: 'unknown',
+      dataAccessExpiresAt: 'unknown',
+      grantedPermissions: knownGrantedPermissions,
+      message: 'পেজ টোকেন যাচাই সফল হয়েছে।',
+    };
+  } catch {
+    return {
+      valid: false,
+      connectionStatus: 'Reauthorization Required',
+      tokenExpiresAt: 'unknown',
+      dataAccessExpiresAt: 'unknown',
+      grantedPermissions: knownGrantedPermissions,
+      message: 'নেটওয়ার্ক সমস্যার কারণে টোকেন যাচাই করা যায়নি।',
+    };
+  }
+}
+
+export async function bestEffortRevokePageSubscription(
+  pageId: string,
+  pageAccessToken: string
+): Promise<void> {
+  try {
+    await fetch(
+      `${graphBaseUrl()}/${encodeURIComponent(pageId)}/subscribed_apps?access_token=${encodeURIComponent(
+        pageAccessToken
+      )}`,
+      { method: 'DELETE' }
+    );
+  } catch {
+    // Non-fatal: local encrypted token is still deleted and connection marked Disconnected
+  }
+}
+
+export function evaluatePageTasks(tasks: string[]): {
+  hasRequiredTasks: boolean;
+  missingTasks: string[];
+} {
+  // Meta Pages eligible for Messenger automation typically grant MANAGE or MODERATE + MESSAGING
+  const hasMessagingOrManage = tasks.includes('MESSAGING') || tasks.includes('MANAGE');
+  const missingTasks: string[] = [];
+  if (!hasMessagingOrManage) {
+    missingTasks.push('MESSAGING');
+  }
+  return {
+    hasRequiredTasks: hasMessagingOrManage,
+    missingTasks,
+  };
+}
