@@ -2674,6 +2674,9 @@ export async function createApp() {
         model: testRes.model,
         modelAvailable: testRes.modelAvailable,
         availableModelsCount: testRes.availableModelsCount,
+        ...(testRes.availableModelsSample?.length
+          ? { availableModelsSample: testRes.availableModelsSample }
+          : {}),
         latencyMs: testRes.probeLatencyMs,
         errorCode: testRes.errorCode || '',
         error: testRes.ok ? '' : mapAIErrorToBengali(testRes.errorCode || 'GROQ_ERROR'),

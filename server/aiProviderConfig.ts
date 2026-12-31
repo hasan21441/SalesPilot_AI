@@ -39,17 +39,37 @@ export interface AIProviderSettings {
 }
 
 export const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
-export const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
+export const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
 
+// Legacy Groq model IDs removed from account tiers — auto-migrated to resolveEnvGroqModel()
+// so stale Firestore/local settings docs never lock production into GROQ_INVALID_MODEL.
+const LEGACY_UNAVAILABLE_GROQ_MODELS = new Set<string>(['llama-3.3-70b-versatile']);
+
+export function isDeprecatedGroqModel(model: string | null | undefined): boolean {
+  const normalized = String(model || '').trim().toLowerCase();
+  return Boolean(normalized) && LEGACY_UNAVAILABLE_GROQ_MODELS.has(normalized);
+}
+
+function stripSurroundingQuotes(raw: string): string {
+  return raw.trim().replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
+}
+
 export function resolveEnvOpenAIModel(): string {
-  const fromEnv = (process.env['OPENAI_MODEL'] || '').trim();
+  const fromEnv = stripSurroundingQuotes(process.env['OPENAI_MODEL'] || '');
   return fromEnv && /^[a-zA-Z0-9._:/-]{2,100}$/.test(fromEnv) ? fromEnv : DEFAULT_OPENAI_MODEL;
 }
 
 export function resolveEnvGroqModel(): string {
-  const fromEnv = (process.env['GROQ_MODEL'] || '').trim();
-  return fromEnv && /^[a-zA-Z0-9._:/-]{2,100}$/.test(fromEnv) ? fromEnv : DEFAULT_GROQ_MODEL;
+  const fromEnv = stripSurroundingQuotes(process.env['GROQ_MODEL'] || '');
+  if (
+    fromEnv &&
+    /^[a-zA-Z0-9._:/-]{2,100}$/.test(fromEnv) &&
+    !isDeprecatedGroqModel(fromEnv)
+  ) {
+    return fromEnv;
+  }
+  return DEFAULT_GROQ_MODEL;
 }
 
 export function resolveEnvGeminiModel(): string {
@@ -101,9 +121,14 @@ function getLocalFilePath(): string {
 
 function sanitizeModelName(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
-  const trimmed = raw.trim();
+  const trimmed = stripSurroundingQuotes(raw);
   if (!trimmed || !/^[a-zA-Z0-9._:/-]{2,100}$/.test(trimmed)) return fallback;
   return trimmed;
+}
+
+function sanitizeGroqModelName(raw: unknown, fallback: string): string {
+  const clean = sanitizeModelName(raw, fallback);
+  return isDeprecatedGroqModel(clean) ? fallback : clean;
 }
 
 export function sanitizeAIProviderSettings(
@@ -156,7 +181,7 @@ export function sanitizeAIProviderSettings(
     fallbackEnabled,
     fallbackProvider: fallbackEnabled ? fallbackProvider : 'none',
     openaiModel: sanitizeModelName(raw?.openaiModel, d.openaiModel),
-    groqModel: sanitizeModelName(raw?.groqModel, d.groqModel),
+    groqModel: sanitizeGroqModelName(raw?.groqModel, d.groqModel),
     geminiModel: sanitizeModelName(raw?.geminiModel, d.geminiModel),
     maxOutputTokens,
     temperature,
@@ -198,7 +223,18 @@ export async function getAIProviderSettings(
     }
   }
 
-  const normalized = sanitizeAIProviderSettings(loaded, getDefaultAIProviderSettings());
+  const defaults = getDefaultAIProviderSettings();
+  const normalized = sanitizeAIProviderSettings(loaded, defaults);
+  if (loaded?.groqModel && isDeprecatedGroqModel(loaded.groqModel)) {
+    console.warn(
+      JSON.stringify({
+        scope: 'ai_provider_config',
+        event: 'migrated_deprecated_groq_model',
+        from: loaded.groqModel,
+        to: normalized.groqModel,
+      })
+    );
+  }
   cachedSettings = { data: normalized, expiresAt: Date.now() + CACHE_TTL_MS };
   return normalized;
 }

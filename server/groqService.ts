@@ -41,6 +41,7 @@ import {
   sanitizeCustomerUntrustedText,
 } from './salesPrompt.ts';
 import {
+  isDeprecatedGroqModel,
   resolveEnvGroqModel,
   type AIProviderSettings,
 } from './aiProviderConfig.ts';
@@ -153,8 +154,14 @@ export function isGroqConfigured(): boolean {
 }
 
 export function getConfiguredGroqModel(settings?: Partial<AIProviderSettings>): string {
-  const fromSettings = (settings?.groqModel || '').trim();
-  if (fromSettings && /^[a-zA-Z0-9._:/-]{2,100}$/.test(fromSettings)) return fromSettings;
+  const fromSettings = (settings?.groqModel || '').trim().replace(/^(["'])([\s\S]*)\1$/, '$2').trim();
+  if (
+    fromSettings &&
+    /^[a-zA-Z0-9._:/-]{2,100}$/.test(fromSettings) &&
+    !isDeprecatedGroqModel(fromSettings)
+  ) {
+    return fromSettings;
+  }
   return resolveEnvGroqModel();
 }
 
@@ -490,6 +497,7 @@ export async function testGroqConnection(
   model: string;
   modelAvailable?: boolean;
   availableModelsCount?: number;
+  availableModelsSample?: string[];
   probeLatencyMs?: number;
   errorCode?: string;
   errorMessage?: string;
@@ -509,17 +517,30 @@ export async function testGroqConnection(
   try {
     const list = await client.models.list();
     const models = Array.isArray(list?.data) ? list.data : [];
-    const count = models.length;
-    const modelAvailable = count === 0 ? true : models.some((m) => m && m.id === model);
+    const modelIds = models
+      .map((m) => (m && typeof m.id === 'string' ? m.id.trim() : ''))
+      .filter(Boolean);
+    const count = modelIds.length;
+    const modelAvailable = count === 0 ? true : modelIds.includes(model);
     if (!modelAvailable) {
+      const sample = modelIds.slice(0, 12);
+      const errorMessage = `Configured model "${model}" is not available for this Groq account tier.${sample.length ? ` Available models include: ${sample.join(', ')}.` : ''}`;
+      logGroqError('groq_test_probe', {
+        outcome: 'invalid_model',
+        errorCode: 'GROQ_INVALID_MODEL',
+        model,
+        availableModelsCount: count,
+        availableModelsSample: sample,
+      });
       return {
         ok: false,
         model,
         modelAvailable: false,
         availableModelsCount: count,
+        availableModelsSample: sample,
         probeLatencyMs: Date.now() - startedMs,
         errorCode: 'GROQ_INVALID_MODEL',
-        errorMessage: `Configured model "${model}" is not listed as available for this Groq account.`,
+        errorMessage,
       };
     }
 

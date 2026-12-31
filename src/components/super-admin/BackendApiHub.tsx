@@ -34,10 +34,9 @@ import {
 type CredentialGroup = 'ai' | 'meta' | 'uddoktapay' | 'bkash';
 
 const GROQ_MODEL_PRESETS = [
-  'llama-3.3-70b-versatile',
-  'llama-3.1-8b-instant',
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
+  'llama-3.1-8b-instant',
 ];
 
 interface BackendApiHubProps {
@@ -896,7 +895,7 @@ export function BackendApiHub({ user, bn, showToast, onStatusSynced }: BackendAp
                 }}
                 className="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm bg-white outline-none focus:border-[#D9571A]"
               >
-                <option value="groq">Groq (Llama 3.3 / Ultra-Fast)</option>
+                <option value="groq">Groq (GPT-OSS 120B / Ultra-Fast)</option>
                 <option value="openai">OpenAI (Responses API)</option>
                 <option value="gemini">Google Gemini</option>
               </select>
@@ -910,7 +909,7 @@ export function BackendApiHub({ user, bn, showToast, onStatusSynced }: BackendAp
                 list="hub-groq-model-presets"
                 value={aiSettings.groqModel}
                 onChange={(e) => setAISettings({ ...aiSettings, groqModel: e.target.value })}
-                placeholder="llama-3.3-70b-versatile"
+                placeholder="openai/gpt-oss-120b"
                 className="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm font-mono outline-none focus:border-[#D9571A]"
               />
               <datalist id="hub-groq-model-presets">
