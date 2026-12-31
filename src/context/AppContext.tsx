@@ -35,6 +35,11 @@ import {
   getTenantOverviewStats,
   syncTenantOrderCount,
 } from '../services/firestoreService';
+import {
+  fetchMetaPagesStatusFromServer,
+  listConnectedFacebookPagesFromFirestore,
+} from '../services/metaService';
+import type { ConnectedFacebookPage } from '../types/meta';
 import { useAuth } from '../hooks/useAuth';
 import { readPendingProfile } from './AuthContext';
 import { getRouteTitle, resolveRoute } from '../config/routes';
@@ -78,6 +83,8 @@ interface AppContextValue {
   setTenant: React.Dispatch<React.SetStateAction<TenantProfile>>;
   channels: ConnectedChannel[];
   setChannels: React.Dispatch<React.SetStateAction<ConnectedChannel[]>>;
+  facebookPages: ConnectedFacebookPage[];
+  refreshFacebookPages: () => Promise<void>;
   products: ProductItem[];
   setProducts: React.Dispatch<React.SetStateAction<ProductItem[]>>;
   knowledgeBase: KnowledgeBaseData;
@@ -139,6 +146,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     balanceBdt: 0,
   }));
   const [channels, setChannels] = useState<ConnectedChannel[]>(() => createFreshChannels('guest'));
+  const [facebookPages, setFacebookPages] = useState<ConnectedFacebookPage[]>([]);
   const [products, setProducts] = useState<ProductItem[]>([]);
   const [knowledgeBase, setKnowledgeBase] = useState<KnowledgeBaseData>(() =>
     createFreshKnowledgeBase('guest')
@@ -164,6 +172,67 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     []
   );
 
+  const buildSyncedChannels = useCallback(
+    (
+      baseChannels: ConnectedChannel[],
+      pages: ConnectedFacebookPage[],
+      uid: string,
+      aiEnabled: boolean
+    ): ConnectedChannel[] => {
+      const nonFbChannels = baseChannels.filter((c) => c.platform !== 'facebook');
+      const fallbackDefaults = createFreshChannels(uid);
+      const otherChannels =
+        nonFbChannels.length > 0
+          ? nonFbChannels
+          : fallbackDefaults.filter((c) => c.platform !== 'facebook');
+
+      const activePages = pages.filter((p) => p.connectionStatus !== 'Disconnected');
+      if (activePages.length === 0) {
+        const defaultFb =
+          baseChannels.find((c) => c.platform === 'facebook') ||
+          fallbackDefaults.find((c) => c.platform === 'facebook')!;
+        return [defaultFb, ...otherChannels];
+      }
+
+      const fbChannelRows: ConnectedChannel[] = activePages.map((p) => ({
+        id: p.pageId,
+        tenantId: p.tenantId || uid,
+        platform: 'facebook',
+        name: p.pageName,
+        handle: p.pageCategory || 'Facebook Page',
+        connected: p.connectionStatus === 'Connected',
+        aiEnabled: aiEnabled || p.aiAgentEnabled,
+        inboxReplyEnabled: p.connectionStatus === 'Connected',
+        commentReplyEnabled: false,
+        commentReplyLocked: true,
+        statusNote:
+          p.connectionStatus === 'Connected'
+            ? 'সংযুক্ত · মেসেঞ্জার সক্রিয়'
+            : p.connectionStatus === 'Token Expired'
+            ? 'টোকেনের মেয়াদ শেষ — পুনঃসংযোগ প্রয়োজন'
+            : 'পুনঃঅনুমোদন প্রয়োজন',
+      }));
+
+      return [...fbChannelRows, ...otherChannels];
+    },
+    []
+  );
+
+  const loadMergedFacebookPages = useCallback(async (nextUser: User): Promise<ConnectedFacebookPage[]> => {
+    const [fsPages, serverRes] = await Promise.all([
+      listConnectedFacebookPagesFromFirestore(nextUser.uid).catch(() => [] as ConnectedFacebookPage[]),
+      fetchMetaPagesStatusFromServer(nextUser).catch(() => ({ pages: [] as ConnectedFacebookPage[] })),
+    ]);
+
+    const byId = new Map<string, ConnectedFacebookPage>();
+    for (const p of fsPages) byId.set(p.pageId, p);
+    for (const p of serverRes.pages || []) byId.set(p.pageId, p);
+
+    return Array.from(byId.values()).sort((a, b) =>
+      (b.updatedAt || '').localeCompare(a.updatedAt || '')
+    );
+  }, []);
+
   const hydrateFreshLocalWorkspace = useCallback((nextUser: User) => {
     const pending = readPendingProfile(nextUser.uid);
     const freshChannels = createFreshChannels(nextUser.uid);
@@ -177,6 +246,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     setProducts([]);
     setOrders([]);
     setConversations([]);
+    setFacebookPages([]);
     setChannels(freshChannels);
     setActivePageId(freshChannels[0].id);
     setAiConfig(createFreshAIConfig(nextUser.uid));
@@ -213,10 +283,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           phone: pending?.phone,
         });
 
-        const [data, stats, general] = await Promise.all([
+        const [data, stats, general, mergedFbPages] = await Promise.all([
           loadTenantWorkspace(nextUser.uid),
           getTenantOverviewStats(nextUser.uid),
           getTenantGeneralSettings(nextUser.uid),
+          loadMergedFacebookPages(nextUser),
         ]);
 
         if (data.tenant) setTenant(data.tenant);
@@ -225,20 +296,46 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setProducts(data.products);
         setOrders(data.orders);
         setConversations([]);
-        const resolvedChannels =
+
+        const activeFbPages = mergedFbPages.filter((p) => p.connectionStatus !== 'Disconnected');
+        setFacebookPages(mergedFbPages);
+
+        const baseChannels =
           data.channels.length > 0 ? data.channels : createFreshChannels(nextUser.uid);
+        const resolvedChannels = buildSyncedChannels(
+          baseChannels,
+          mergedFbPages,
+          nextUser.uid,
+          Boolean(data.aiConfig?.enabled)
+        );
         setChannels(resolvedChannels);
-        setActivePageId(resolvedChannels[0]?.id || 'ch_fb_default');
+        setActivePageId((prev) => {
+          if (activeFbPages.some((p) => p.pageId === prev)) return prev;
+          return activeFbPages[0]?.pageId || resolvedChannels[0]?.id || 'ch_fb_default';
+        });
+
+        const liveConnectedCount = activeFbPages.filter(
+          (p) => p.connectionStatus === 'Connected'
+        ).length || activeFbPages.length;
+
         setOverviewStats(
-          stats || {
-            tenantId: nextUser.uid,
-            ownerId: nextUser.uid,
-            totalPages: resolvedChannels.filter((c) => c.connected).length,
-            totalConversations: 0,
-            totalOrders: data.orders.length,
-            availableCredits: data.tenant?.availableCredits ?? 0,
-            updatedAt: new Date().toISOString().slice(0, 10),
-          }
+          stats
+            ? {
+                ...stats,
+                totalPages: Math.max(stats.totalPages, liveConnectedCount),
+              }
+            : {
+                tenantId: nextUser.uid,
+                ownerId: nextUser.uid,
+                totalPages: Math.max(
+                  liveConnectedCount,
+                  resolvedChannels.filter((c) => c.connected).length
+                ),
+                totalConversations: 0,
+                totalOrders: data.orders.length,
+                availableCredits: data.tenant?.availableCredits ?? 0,
+                updatedAt: new Date().toISOString().slice(0, 10),
+              }
         );
         setGeneralSettings(general);
         setIsCloudSynced(true);
@@ -250,7 +347,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setDashboardLoading(false);
       }
     },
-    [hydrateFreshLocalWorkspace]
+    [hydrateFreshLocalWorkspace, loadMergedFacebookPages, buildSyncedChannels]
   );
 
   // Sync workspace whenever AuthContext resolves a user change
@@ -264,6 +361,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setDashboardError(null);
       setOverviewStats(null);
       setGeneralSettings(null);
+      setFacebookPages([]);
       setTenant({
         ...createFreshTenantProfile('guest', '', {
           ownerName: 'SalesPilot Merchant',
@@ -299,6 +397,43 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await syncUserWorkspace(currentUser);
     }
   }, [currentUser, syncUserWorkspace]);
+
+  const refreshFacebookPages = useCallback(async () => {
+    if (!currentUser) return;
+    const mergedFbPages = await loadMergedFacebookPages(currentUser);
+    const activeFbPages = mergedFbPages.filter((p) => p.connectionStatus !== 'Disconnected');
+    setFacebookPages(mergedFbPages);
+    setChannels((prev) =>
+      buildSyncedChannels(prev, mergedFbPages, currentUser.uid, aiConfig.enabled)
+    );
+    setActivePageId((prev) => {
+      if (activeFbPages.some((p) => p.pageId === prev)) return prev;
+      return activeFbPages[0]?.pageId || 'ch_fb_default';
+    });
+    const liveCount =
+      activeFbPages.filter((p) => p.connectionStatus === 'Connected').length ||
+      activeFbPages.length;
+    setOverviewStats((prev) =>
+      prev
+        ? { ...prev, totalPages: liveCount }
+        : {
+            tenantId: currentUser.uid,
+            ownerId: currentUser.uid,
+            totalPages: liveCount,
+            totalConversations: 0,
+            totalOrders: orders.length,
+            availableCredits: tenant.availableCredits,
+            updatedAt: new Date().toISOString().slice(0, 10),
+          }
+    );
+  }, [
+    currentUser,
+    loadMergedFacebookPages,
+    buildSyncedChannels,
+    aiConfig.enabled,
+    orders.length,
+    tenant.availableCredits,
+  ]);
 
   useEffect(() => {
     const initial = resolveRoute(window.location.pathname);
@@ -542,6 +677,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         setTenant,
         channels,
         setChannels,
+        facebookPages,
+        refreshFacebookPages,
         products,
         setProducts,
         knowledgeBase,

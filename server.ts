@@ -1180,7 +1180,49 @@ export async function createApp() {
     }
 
     res.setHeader('Cache-Control', 'no-store');
-    const pages = listSafePagesForTenant(tenantResult.tenantId).map(toClientSafePage);
+    const vaultPages = listSafePagesForTenant(tenantResult.tenantId).map(toClientSafePage);
+    const byId = new Map<string, ReturnType<typeof toClientSafePage>>();
+    for (const p of vaultPages) byId.set(p.pageId, p);
+
+    try {
+      const callerCtx = buildCallerContext(authUser.rawToken);
+      const fsDocs = await fsListCollection(
+        callerCtx,
+        `tenants/${tenantResult.tenantId}/facebookPages`,
+        50
+      );
+      for (const d of fsDocs) {
+        const pageId = String(d.pageId || d.__id || '').trim();
+        if (!pageId || byId.has(pageId)) continue;
+        byId.set(pageId, {
+          pageId,
+          pageName: String(d.pageName || 'Facebook Page'),
+          pagePicture: String(d.pagePicture || ''),
+          pageCategory: String(d.pageCategory || 'Facebook Page'),
+          tenantId: String(d.tenantId || tenantResult.tenantId),
+          connectedBy: String(d.connectedBy || ''),
+          connectionStatus: (String(d.connectionStatus || 'Connected') as ReturnType<
+            typeof toClientSafePage
+          >['connectionStatus']),
+          grantedPermissions: Array.isArray(d.grantedPermissions)
+            ? d.grantedPermissions.map(String)
+            : [],
+          pageTasks: Array.isArray(d.pageTasks) ? d.pageTasks.map(String) : [],
+          tokenSecretReference: String(d.tokenSecretReference || ''),
+          tokenExpiresAt: String(d.tokenExpiresAt || 'unknown'),
+          lastTokenValidationAt: String(d.lastTokenValidationAt || ''),
+          aiAgentEnabled: Boolean(d.aiAgentEnabled),
+          connectedAt: String(d.connectedAt || ''),
+          updatedAt: String(d.updatedAt || ''),
+        });
+      }
+    } catch {
+      // Keep vault pages if Firestore read is unavailable
+    }
+
+    const pages = Array.from(byId.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
     res.json({
       pages,
       config: getMetaConfigStatus(),

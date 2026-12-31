@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   AlertCircle,
   ArrowRight,
   BookOpen,
+  Check,
   ChevronDown,
   Clock,
   Eye,
@@ -12,6 +13,7 @@ import {
   MessageSquare,
   Package,
   Phone,
+  Plus,
   RefreshCw,
   Smartphone,
 } from 'lucide-react';
@@ -63,10 +65,13 @@ export function DashboardOverview() {
     tenant,
     channels,
     setChannels,
+    facebookPages,
+    refreshFacebookPages,
     orders,
     conversations,
     aiConfig,
     setAiConfig,
+    persistAIConfig,
     activePageId,
     setActivePageId,
     dashboardLoading,
@@ -81,6 +86,9 @@ export function DashboardOverview() {
   const { currentUser, userProfile } = useAuth();
   const [hideBalance, setHideBalance] = useState(false);
   const [bannerSlide, setBannerSlide] = useState(0);
+  const [pageDropdownOpen, setPageDropdownOpen] = useState(false);
+  const [refreshingPages, setRefreshingPages] = useState(false);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
   const [catalogSummary, setCatalogSummary] = useState<{
     activeProducts: number;
     outOfStock: number;
@@ -127,11 +135,57 @@ export function DashboardOverview() {
     };
   }, [currentUser, isCloudSynced, userProfile?.tenantId, userProfile?.businessName, userProfile?.phone]);
 
+  useEffect(() => {
+    if (!currentUser || !isCloudSynced) return;
+    let lastSyncAt = Date.now();
+    const syncIfStale = () => {
+      const now = Date.now();
+      if (now - lastSyncAt < 8000) return;
+      lastSyncAt = now;
+      void refreshFacebookPages();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') syncIfStale();
+    };
+    window.addEventListener('focus', syncIfStale);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('focus', syncIfStale);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [currentUser, isCloudSynced, refreshFacebookPages]);
+
+  useEffect(() => {
+    if (!pageDropdownOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
+        setPageDropdownOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPageDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [pageDropdownOpen]);
+
   const todayIso = new Date().toISOString().slice(0, 10);
-  const fbPages = channels.filter((c) => c.platform === 'facebook' && c.connected);
-  const activeChannel = channels.find((c) => c.id === activePageId) || fbPages[0];
+  const activeFbPages = facebookPages.filter((p) => p.connectionStatus !== 'Disconnected');
+  const selectedFbPage =
+    activeFbPages.find((p) => p.pageId === activePageId) || activeFbPages[0] || null;
+  const fbChannels = channels.filter((c) => c.platform === 'facebook');
+  const activeChannel =
+    fbChannels.find((c) => c.id === (selectedFbPage?.pageId || activePageId)) || fbChannels[0];
+  const otherChannels = channels.filter((c) => c.platform !== 'facebook').slice(0, 2);
+
+  const liveFbPagesCount =
+    activeFbPages.filter((p) => p.connectionStatus === 'Connected').length || activeFbPages.length;
   const connectedCount = user
-    ? overviewStats?.totalPages ?? channels.filter((c) => c.connected).length
+    ? Math.max(liveFbPagesCount, overviewStats?.totalPages ?? 0, channels.filter((c) => c.connected).length)
     : channels.filter((c) => c.connected).length;
   const totalOrdersCount = user ? overviewStats?.totalOrders ?? orders.length : orders.length;
   const totalConversationsCount = user
@@ -163,8 +217,21 @@ export function DashboardOverview() {
   };
 
   const toggleGlobalAi = (val: boolean) => {
-    setAiConfig((prev) => ({ ...prev, enabled: val }));
+    const nextCfg = { ...aiConfig, enabled: val };
+    setAiConfig(nextCfg);
+    void persistAIConfig(nextCfg);
     showToast(val ? 'AI সেলস এজেন্ট চালু করা হয়েছে।' : 'AI সেলস এজেন্ট সাময়িকভাবে বন্ধ আছে।');
+  };
+
+  const handleRefreshPages = async () => {
+    if (refreshingPages) return;
+    setRefreshingPages(true);
+    try {
+      await refreshFacebookPages();
+      showToast('সংযুক্ত Facebook পেজের তালিকা আপডেট হয়েছে।', 'info');
+    } finally {
+      setRefreshingPages(false);
+    }
   };
 
   const banners = [
@@ -242,42 +309,178 @@ export function DashboardOverview() {
       <StaggerItem className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-stretch">
         <div className="xl:col-span-7 flex flex-col gap-4">
           {/* Hero Orange Summary Card */}
-          <div className="hero-orange-card card-lift rounded-3xl p-5 sm:p-6 text-white relative overflow-hidden shadow-sm">
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -right-14 -top-14 w-64 h-64 rounded-full border border-white/15"
-            />
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute -right-2 top-12 w-48 h-48 rounded-full border border-white/10"
-            />
+          <div className="hero-orange-card card-lift rounded-3xl p-5 sm:p-6 text-white relative shadow-sm">
+            <div aria-hidden="true" className="pointer-events-none absolute inset-0 rounded-3xl overflow-hidden">
+              <div className="absolute -right-14 -top-14 w-64 h-64 rounded-full border border-white/15" />
+              <div className="absolute -right-2 top-12 w-48 h-48 rounded-full border border-white/10" />
+            </div>
 
             {/* Top Selector + AI চালু Switch */}
-            <div className="relative flex flex-wrap items-center justify-between gap-3 mb-4">
-              <div className="relative flex-1 min-w-[200px] max-w-xs">
-                <select
+            <div className="relative z-20 flex flex-wrap items-center justify-between gap-3 mb-4">
+              <div ref={dropdownRef} className="relative flex-1 min-w-[215px] max-w-xs">
+                <button
+                  type="button"
+                  aria-haspopup="listbox"
+                  aria-expanded={pageDropdownOpen}
                   aria-label="Active Facebook Page"
-                  value={activeChannel?.id || ''}
-                  onChange={(e) => setActivePageId(e.target.value)}
-                  disabled={fbPages.length === 0}
-                  className="w-full appearance-none rounded-full border border-white/35 bg-white/12 hover:bg-white/18 text-white pl-4 pr-9 py-2.5 text-sm font-semibold outline-none truncate disabled:opacity-80"
+                  onClick={() => setPageDropdownOpen((prev) => !prev)}
+                  className="w-full rounded-full border border-white/40 bg-white/15 hover:bg-white/22 text-white pl-2.5 pr-3.5 py-2 text-sm font-semibold outline-none flex items-center justify-between gap-2 transition-colors focus-visible:ring-2 focus-visible:ring-white/80"
                 >
-                  {fbPages.length === 0 ? (
-                    <option value="" className="text-gray-900">
-                      কোনো Facebook পেজ কানেক্ট নেই
-                    </option>
-                  ) : (
-                    fbPages.map((page) => (
-                      <option key={page.id} value={page.id} className="text-gray-900">
-                        {page.name}
-                      </option>
-                    ))
+                  <span className="flex items-center gap-2 min-w-0">
+                    {selectedFbPage?.pagePicture ? (
+                      <img
+                        src={selectedFbPage.pagePicture}
+                        alt={selectedFbPage.pageName}
+                        className="w-6 h-6 rounded-full object-cover border border-white/50 shrink-0"
+                      />
+                    ) : (
+                      <span className="w-6 h-6 rounded-full bg-white text-[#1877F2] flex items-center justify-center shrink-0">
+                        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className="w-3.5 h-3.5">
+                          <path d="M22 12.06C22 6.504 17.523 2 12 2S2 6.504 2 12.06c0 5.022 3.657 9.184 8.438 9.94v-7.03H7.898v-2.91h2.54V9.845c0-2.522 1.492-3.915 3.777-3.915 1.094 0 2.238.197 2.238.197v2.476h-1.26c-1.243 0-1.63.775-1.63 1.57v1.887h2.773l-.443 2.91h-2.33V22C18.343 21.244 22 17.082 22 12.06Z" />
+                        </svg>
+                      </span>
+                    )}
+                    <span className="truncate">
+                      {selectedFbPage ? selectedFbPage.pageName : 'কোনো Facebook পেজ কানেক্ট নেই'}
+                    </span>
+                    {selectedFbPage && (
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          selectedFbPage.connectionStatus === 'Connected'
+                            ? 'bg-emerald-300'
+                            : 'bg-amber-300'
+                        }`}
+                      />
+                    )}
+                  </span>
+                  <ChevronDown
+                    size={16}
+                    className={`shrink-0 text-white/90 transition-transform duration-200 ${
+                      pageDropdownOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                <AnimatePresence>
+                  {pageDropdownOpen && (
+                    <motion.div
+                      role="listbox"
+                      aria-label="Connected Facebook Pages"
+                      initial={{ opacity: 0, y: -6, scale: 0.97 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -6, scale: 0.97 }}
+                      transition={{ duration: 0.16, ease: MOTION_EASE }}
+                      className="absolute left-0 right-0 sm:w-80 top-full mt-2 z-40 rounded-2xl bg-white text-gray-900 border border-gray-200 shadow-[0_18px_40px_rgba(15,23,42,0.22)] overflow-hidden"
+                    >
+                      <div className="px-3.5 py-2.5 border-b border-gray-100 bg-gray-50/80 flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-gray-700">
+                          সংযুক্ত Facebook পেজ ({activeFbPages.length})
+                        </span>
+                        {user && (
+                          <button
+                            type="button"
+                            onClick={() => void handleRefreshPages()}
+                            disabled={refreshingPages}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#D9571A] hover:underline disabled:opacity-50"
+                          >
+                            <RefreshCw size={11} className={refreshingPages ? 'animate-spin' : ''} />
+                            রিফ্রেশ
+                          </button>
+                        )}
+                      </div>
+
+                      {activeFbPages.length === 0 ? (
+                        <div className="p-4 text-center space-y-2.5">
+                          <p className="text-xs text-gray-600">
+                            এখনো কোনো Facebook পেজ সংযুক্ত করা হয়নি।
+                          </p>
+                          <AppLink
+                            to="/dashboard/pages"
+                            onClick={() => setPageDropdownOpen(false)}
+                            className="inline-flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl bg-[#1877F2] hover:bg-[#1465D0] text-white text-xs font-semibold transition-colors"
+                          >
+                            <Plus size={14} />
+                            Facebook পেজ কানেক্ট করুন
+                          </AppLink>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="max-h-60 overflow-y-auto divide-y divide-gray-100 p-1.5 space-y-0.5">
+                            {activeFbPages.map((page) => {
+                              const isSelected = selectedFbPage?.pageId === page.pageId;
+                              const isHealthy = page.connectionStatus === 'Connected';
+                              return (
+                                <button
+                                  key={page.pageId}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  onClick={() => {
+                                    setActivePageId(page.pageId);
+                                    setPageDropdownOpen(false);
+                                  }}
+                                  className={`w-full px-2.5 py-2 rounded-xl flex items-center justify-between gap-2.5 text-left transition-colors ${
+                                    isSelected ? 'bg-[#FFF5EE]' : 'hover:bg-gray-50'
+                                  }`}
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    {page.pagePicture ? (
+                                      <img
+                                        src={page.pagePicture}
+                                        alt={page.pageName}
+                                        className="w-8 h-8 rounded-full object-cover border border-gray-200 shrink-0"
+                                      />
+                                    ) : (
+                                      <ChannelGlyph channel="facebook" size="sm" />
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="text-xs font-bold text-gray-900 truncate">
+                                        {page.pageName}
+                                      </div>
+                                      <div className="flex items-center gap-1.5 text-[11px] text-gray-500 truncate">
+                                        <span
+                                          className={`inline-block w-1.5 h-1.5 rounded-full shrink-0 ${
+                                            isHealthy ? 'bg-emerald-500' : 'bg-amber-500'
+                                          }`}
+                                        />
+                                        <span className={isHealthy ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                                          {isHealthy
+                                            ? 'সংযুক্ত'
+                                            : page.connectionStatus === 'Token Expired'
+                                            ? 'টোকেন মেয়াদোত্তীর্ণ'
+                                            : 'পুনঃসংযোগ প্রয়োজন'}
+                                        </span>
+                                        {page.pageCategory && (
+                                          <>
+                                            <span>·</span>
+                                            <span className="truncate">{page.pageCategory}</span>
+                                          </>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  {isSelected && (
+                                    <Check size={15} className="text-[#D9571A] shrink-0" />
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="p-2 border-t border-gray-100 bg-gray-50/70">
+                            <AppLink
+                              to="/dashboard/pages"
+                              onClick={() => setPageDropdownOpen(false)}
+                              className="w-full py-1.5 px-2.5 rounded-lg text-xs font-semibold text-[#D9571A] hover:bg-[#FFF5EE] flex items-center justify-between transition-colors"
+                            >
+                              <span>নতুন পেজ যুক্ত বা পরিচালনা করুন</span>
+                              <ArrowRight size={13} />
+                            </AppLink>
+                          </div>
+                        </>
+                      )}
+                    </motion.div>
                   )}
-                </select>
-                <ChevronDown
-                  size={16}
-                  className="pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 text-white/90"
-                />
+                </AnimatePresence>
               </div>
 
               <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full border border-white/35 bg-white/15 shrink-0">
@@ -320,28 +523,41 @@ export function DashboardOverview() {
               </AppLink>
             </div>
 
-            {/* Balance Row */}
+            {/* Credits & Balance Row */}
             <div className="relative flex items-end justify-between gap-4 mb-5">
               <div>
                 <div className="flex flex-wrap items-center gap-2 mb-1">
-                  <span className="text-sm font-medium text-white/95">ব্যালেন্স</span>
+                  <span className="text-sm font-medium text-white/95">উপলব্ধ ক্রেডিট</span>
                   <button
                     type="button"
                     onClick={() => setHideBalance((h) => !h)}
-                    aria-label={hideBalance ? 'Show Balance' : 'Hide Balance'}
+                    aria-label={hideBalance ? 'Show Credits' : 'Hide Credits'}
                     className="text-white/85 hover:text-white p-0.5"
                   >
                     {hideBalance ? <Eye size={15} /> : <EyeOff size={15} />}
                   </button>
-                  {tenant.balanceBdt < 50 && (
+                  {availableCreditsCount < 100 ? (
                     <span className="px-2.5 py-0.5 rounded-full bg-[#F43F5E] text-white text-xs font-bold">
-                      ব্যালেন্স কম!
+                      ক্রেডিট কম!
+                    </span>
+                  ) : (
+                    <span className="px-2.5 py-0.5 rounded-full bg-white/20 text-white text-xs font-semibold">
+                      সক্রিয়
                     </span>
                   )}
                 </div>
                 <div className="text-3xl sm:text-4xl font-bold font-display tabular-nums tracking-tight">
-                  {hideBalance ? '৳ •••' : <CountUpNumber value={tenant.balanceBdt} prefix="৳ " formatLocale />}
+                  {hideBalance ? (
+                    '••• ক্রেডিট'
+                  ) : (
+                    <CountUpNumber value={availableCreditsCount} suffix=" ক্রেডিট" formatLocale />
+                  )}
                 </div>
+                {tenant.balanceBdt > 0 && !hideBalance && (
+                  <div className="text-xs text-white/85 mt-1 tabular-nums">
+                    ওয়ালেট ব্যালেন্স: ৳{tenant.balanceBdt.toLocaleString('en-US')}
+                  </div>
+                )}
               </div>
 
               <AppLink
@@ -424,7 +640,72 @@ export function DashboardOverview() {
         {/* Right Column: Connected Channels Card (Screenshot 1 exact rows) + 4 Quick Stats */}
         <div className="xl:col-span-5 flex flex-col gap-4">
           <div className="bg-white rounded-3xl border border-gray-200/80 divide-y divide-gray-100 overflow-hidden">
-            {channels.slice(0, 3).map((ch) => (
+            {/* Primary / Selected Facebook Page Row */}
+            <div className="p-4 sm:p-5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                {selectedFbPage?.pagePicture ? (
+                  <img
+                    src={selectedFbPage.pagePicture}
+                    alt={selectedFbPage.pageName}
+                    className="w-11 h-11 rounded-full object-cover border border-gray-200 shrink-0"
+                  />
+                ) : (
+                  <ChannelGlyph channel="facebook" size="lg" />
+                )}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="text-[15px] font-bold text-gray-900 truncate">
+                      {selectedFbPage ? selectedFbPage.pageName : 'Facebook Page'}
+                    </span>
+                    {selectedFbPage && selectedFbPage.connectionStatus === 'Connected' && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-semibold shrink-0">
+                        সংযুক্ত
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-gray-500 truncate mt-0.5">
+                    {selectedFbPage
+                      ? activeFbPages.length > 1
+                        ? `মোট ${activeFbPages.length}টি Facebook পেজ সংযুক্ত · মেসেঞ্জার সক্রিয়`
+                        : `${selectedFbPage.pageCategory || 'Facebook Page'} · মেসেঞ্জার সক্রিয়`
+                      : 'আপনার Facebook পেজ সংযুক্ত করুন'}
+                  </div>
+                </div>
+              </div>
+
+              {selectedFbPage ? (
+                <div className="flex flex-col gap-2 shrink-0">
+                  <div className="flex items-center justify-between gap-2.5 px-2.5 py-1 rounded-full border border-gray-200 bg-gray-50/70">
+                    <span className="inline-flex items-center gap-1 text-xs font-semibold text-gray-800 whitespace-nowrap">
+                      <MessageSquare size={12} className="text-[#1D74F5]" />
+                      ইনবক্স
+                    </span>
+                    <ToggleSwitch
+                      checked={activeChannel?.inboxReplyEnabled ?? true}
+                      onChange={(val) => toggleChannelInbox(selectedFbPage.pageId, val)}
+                      tone="blue"
+                      size="sm"
+                      label="Toggle Inbox AI"
+                    />
+                  </div>
+                  <AppLink
+                    to="/dashboard/pages"
+                    className="text-center px-2.5 py-1 rounded-full border border-gray-200 bg-white hover:bg-gray-50 text-[11px] font-semibold text-gray-700 whitespace-nowrap transition-colors"
+                  >
+                    পেজ পরিচালনা
+                  </AppLink>
+                </div>
+              ) : (
+                <AppLink
+                  to="/dashboard/pages"
+                  className="px-4 py-2 rounded-full border border-emerald-200 text-emerald-600 hover:bg-emerald-50 text-sm font-semibold whitespace-nowrap shrink-0 transition-colors"
+                >
+                  কানেক্ট
+                </AppLink>
+              )}
+            </div>
+
+            {otherChannels.map((ch) => (
               <div
                 key={ch.id}
                 className="p-4 sm:p-5 flex items-center justify-between gap-3"
@@ -433,7 +714,7 @@ export function DashboardOverview() {
                   <ChannelGlyph channel={ch.platform} size="lg" />
                   <div className="min-w-0">
                     <div className="text-[15px] font-bold text-gray-900 truncate">
-                      {ch.platform === 'facebook' ? ch.name : ch.name}
+                      {ch.name}
                     </div>
                     <div className="text-xs text-gray-500 truncate mt-0.5">{ch.statusNote}</div>
                   </div>

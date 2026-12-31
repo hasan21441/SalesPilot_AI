@@ -316,35 +316,47 @@ export async function getTenantOverviewStats(
   const tid = safeId(tenantId);
   const path = `tenants/${tid}/stats/overview`;
   try {
-    const [statsSnap, tenantSnap, ordersCountSnap, channelsCountSnap] = await withFirestoreRetry(
-      () =>
+    const [statsSnap, tenantSnap, ordersCountSnap, channelsCountSnap, fbPagesCountSnap, convCountSnap] =
+      await withFirestoreRetry(() =>
         Promise.all([
           getDoc(doc(db, 'tenants', tid, 'stats', 'overview')),
           getDoc(doc(db, 'tenants', tid)),
           getCountFromServer(
             query(collection(db, 'tenants', tid, 'orders'), where('ownerId', '==', tid))
-          ),
+          ).catch(() => null),
           getCountFromServer(
             query(
               collection(db, 'tenants', tid, 'channels'),
               where('ownerId', '==', tid),
               where('connected', '==', true)
             )
-          ),
+          ).catch(() => null),
+          getCountFromServer(
+            query(
+              collection(db, 'tenants', tid, 'facebookPages'),
+              where('ownerId', '==', tid),
+              where('connectionStatus', '==', 'Connected')
+            )
+          ).catch(() => null),
+          getCountFromServer(
+            query(collection(db, 'tenants', tid, 'conversations'), where('ownerId', '==', tid))
+          ).catch(() => null),
         ])
-    );
+      );
 
     const s = statsSnap.exists() ? statsSnap.data() : {};
     const t = tenantSnap.exists() ? tenantSnap.data() : {};
-    const liveOrders = ordersCountSnap.data().count;
-    const livePages = channelsCountSnap.data().count;
+    const liveOrders = ordersCountSnap ? ordersCountSnap.data().count : 0;
+    const liveChannels = channelsCountSnap ? channelsCountSnap.data().count : 0;
+    const liveFbPages = fbPagesCountSnap ? fbPagesCountSnap.data().count : 0;
+    const liveConvs = convCountSnap ? convCountSnap.data().count : 0;
 
     return {
       tenantId: tid,
       ownerId: tid,
-      totalPages: Math.max(Number(s.totalPages) || 0, livePages),
-      totalConversations: Math.max(Number(s.totalConversations) || 0, 0),
-      totalOrders: liveOrders,
+      totalPages: Math.max(Number(s.totalPages) || 0, liveChannels, liveFbPages),
+      totalConversations: Math.max(Number(s.totalConversations) || 0, liveConvs, 0),
+      totalOrders: Math.max(Number(s.totalOrders) || 0, liveOrders),
       availableCredits:
         typeof t.availableCredits === 'number'
           ? t.availableCredits

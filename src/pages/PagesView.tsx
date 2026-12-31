@@ -92,7 +92,7 @@ function isTrustedOAuthOrigin(origin: string): boolean {
 }
 
 export function PagesView() {
-  const { channels, setChannels, showToast } = useApp();
+  const { channels, setChannels, refreshFacebookPages, showToast } = useApp();
   const { currentUser, isEmailVerified, tenantId } = useAuth();
 
   const [loading, setLoading] = useState(true);
@@ -309,6 +309,7 @@ export function PagesView() {
       setPendingSelection(null);
       setSelectedPageIds([]);
       await loadConnectedData();
+      void refreshFacebookPages();
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'নির্বাচিত পেজ সংযোগ করা যায়নি।'
@@ -329,6 +330,7 @@ export function PagesView() {
           prev.map((p) => (p.pageId === page.pageId ? res.page! : p))
         );
       }
+      void refreshFacebookPages();
       showToast(res.message || 'টোকেন যাচাই সম্পন্ন হয়েছে।', res.ok ? 'success' : 'info');
     } catch (err) {
       setErrorBanner(
@@ -350,6 +352,7 @@ export function PagesView() {
           prev.map((p) => (p.pageId === disconnectTarget.pageId ? res.page! : p))
         );
       }
+      void refreshFacebookPages();
       showToast(res.message, 'info');
       setDisconnectTarget(null);
     } catch (err) {
