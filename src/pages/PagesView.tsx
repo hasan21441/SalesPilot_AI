@@ -13,27 +13,36 @@ import {
   ShieldCheck,
   Trash2,
   Unlink,
+  Sliders,
+  Sparkles,
+  ExternalLink,
   X,
 } from 'lucide-react';
 import { ChannelGlyph } from '../components/ChannelGlyph';
 import { ToggleSwitch } from '../components/ToggleSwitch';
+import { AppLink } from '../components/AppLink';
 import { useApp } from '../context/AppContext';
 import { useAuth } from '../hooks/useAuth';
 import {
   connectSelectedMetaPages,
   disconnectMetaPage,
   fetchAvailableMetaPages,
+  fetchMetaPageSettings,
   fetchMetaPagesStatusFromServer,
   listConnectedFacebookPagesFromFirestore,
+  saveMetaPageSettings,
   startMetaOAuthFlow,
+  toggleMetaPageAI,
   validateMetaPageToken,
 } from '../services/metaService';
+import { listLiveConversations } from '../services/messengerClient';
 import type {
   ConnectedFacebookPage,
   FacebookConnectionStatus,
   MetaAvailablePage,
   MetaAvailablePagesResponse,
   MetaConfigStatus,
+  PageAISettings,
 } from '../types/meta';
 
 const STATUS_META: Record<
@@ -108,9 +117,19 @@ export function PagesView() {
 
   // Action states
   const [validatingPageId, setValidatingPageId] = useState<string | null>(null);
+  const [togglingAiPageId, setTogglingAiPageId] = useState<string | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<ConnectedFacebookPage | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
   const [channelInfoModal, setChannelInfoModal] = useState<'instagram' | 'whatsapp' | null>(null);
+  const [pageStatsMap, setPageStatsMap] = useState<
+    Record<string, { totalConversations: number; unreadCount: number }>
+  >({});
+
+  // Per-page AI settings modal
+  const [settingsTarget, setSettingsTarget] = useState<ConnectedFacebookPage | null>(null);
+  const [loadingSettings, setLoadingSettings] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [pageSettingsDraft, setPageSettingsDraft] = useState<PageAISettings | null>(null);
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -157,6 +176,23 @@ export function PagesView() {
       }
 
       setConnectedPages(mergedPages);
+
+      const ownerKey = tenantId || currentUser.uid;
+      try {
+        const convList = await listLiveConversations(ownerKey);
+        const stats: Record<string, { totalConversations: number; unreadCount: number }> = {};
+        for (const c of convList) {
+          if (!c.pageId) continue;
+          const prev = stats[c.pageId] || { totalConversations: 0, unreadCount: 0 };
+          stats[c.pageId] = {
+            totalConversations: prev.totalConversations + 1,
+            unreadCount: prev.unreadCount + (Number(c.unreadCount) || 0),
+          };
+        }
+        setPageStatsMap(stats);
+      } catch {
+        setPageStatsMap({});
+      }
 
       if (available?.hasPendingSelection) {
         setPendingSelection(available);
@@ -364,6 +400,65 @@ export function PagesView() {
     }
   };
 
+  const handleTogglePageAI = async (page: ConnectedFacebookPage, nextEnabled: boolean) => {
+    if (!currentUser || page.connectionStatus === 'Disconnected') return;
+    setTogglingAiPageId(page.pageId);
+    setErrorBanner(null);
+    try {
+      const res = await toggleMetaPageAI(currentUser, page.pageId, nextEnabled);
+      setConnectedPages((prev) =>
+        prev.map((p) => (p.pageId === page.pageId ? { ...p, aiAgentEnabled: res.aiAgentEnabled } : p))
+      );
+      void refreshFacebookPages();
+      showToast(res.message, res.aiAgentEnabled ? 'success' : 'info');
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'AI অটো-রিপ্লাই স্ট্যাটাস পরিবর্তন করা যায়নি।'
+      );
+    } finally {
+      setTogglingAiPageId(null);
+    }
+  };
+
+  const handleOpenPageSettings = async (page: ConnectedFacebookPage) => {
+    if (!currentUser) return;
+    setSettingsTarget(page);
+    setLoadingSettings(true);
+    setPageSettingsDraft(null);
+    setErrorBanner(null);
+    try {
+      const settings = await fetchMetaPageSettings(currentUser, page.pageId);
+      setPageSettingsDraft(settings);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'পেজ AI সেটিংস লোড করা যায়নি।');
+      setSettingsTarget(null);
+    } finally {
+      setLoadingSettings(false);
+    }
+  };
+
+  const handleSavePageSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser || !settingsTarget || !pageSettingsDraft) return;
+    setSavingSettings(true);
+    try {
+      const saved = await saveMetaPageSettings(currentUser, settingsTarget.pageId, {
+        businessNameOverride: pageSettingsDraft.businessNameOverride,
+        welcomeMessage: pageSettingsDraft.welcomeMessage,
+        customInstructions: pageSettingsDraft.customInstructions,
+        autoReplyDelaySec: pageSettingsDraft.autoReplyDelaySec,
+        autoCollectOrderOverride: pageSettingsDraft.autoCollectOrderOverride,
+      });
+      setPageSettingsDraft(saved);
+      showToast(`“${settingsTarget.pageName}”-এর AI সেটিংস সংরক্ষিত হয়েছে!`);
+      setSettingsTarget(null);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'পেজ AI সেটিংস সংরক্ষণ করা যায়নি।', 'warning');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
   const handleCopyRedirectUri = async () => {
     const uri = metaConfig?.redirectUri || `${window.location.origin}/api/meta/oauth/callback`;
     try {
@@ -371,6 +466,16 @@ export function PagesView() {
       showToast('OAuth Callback URL কপি করা হয়েছে।');
     } catch {
       showToast('URL কপি করা যায়নি, অনুগ্রহ করে ম্যানুয়ালি সিলেক্ট করুন।', 'info');
+    }
+  };
+
+  const handleCopyWebhookUrl = async () => {
+    const uri = `${window.location.origin}/api/webhooks/messenger`;
+    try {
+      await navigator.clipboard.writeText(uri);
+      showToast('Messenger Webhook URL কপি করা হয়েছে।');
+    } catch {
+      showToast('Webhook URL কপি করা যায়নি, অনুগ্রহ করে ম্যানুয়ালি সিলেক্ট করুন।', 'info');
     }
   };
 
@@ -424,11 +529,11 @@ export function PagesView() {
             <div className="space-y-1">
               <div className="font-bold">Meta OAuth সেটআপ বাকি আছে</div>
               <p className="text-xs leading-relaxed">
-                আসল Facebook Page সংযোগ চালু করতে <code className="font-mono bg-amber-100 px-1 rounded">Settings &gt; Secrets</code>-এ নিচের ভেরিয়েবলগুলো যুক্ত করুন:{' '}
+                আসল Facebook Page সংযোগ চালু করতে <code className="font-mono bg-amber-100 px-1 rounded">Settings &gt; Secrets</code> অথবা Vercel Environment Variables-এ নিচের ভেরিয়েবলগুলো যুক্ত করুন:{' '}
                 <span className="font-mono font-semibold">
                   {metaConfig.missingEnvVars.join(', ')}
                 </span>
-                । বিস্তারিত নির্দেশনা রয়েছে <code className="font-mono bg-amber-100 px-1 rounded">META_SETUP.md</code> ফাইলে।
+                {' '}(এবং Webhook ভেরিফিকেশনের জন্য <code className="font-mono bg-amber-100 px-1 rounded">META_VERIFY_TOKEN</code>)। বিস্তারিত নির্দেশনা রয়েছে <code className="font-mono bg-amber-100 px-1 rounded">META_SETUP.md</code> ফাইলে।
               </p>
             </div>
           </div>
@@ -442,8 +547,30 @@ export function PagesView() {
               className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-50 text-xs font-semibold text-amber-900 shrink-0"
             >
               <Copy size={13} />
-              কপি করুন
+              Callback কপি
             </button>
+          </div>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <code className="text-[11px] font-mono bg-white border border-amber-200 rounded-lg px-2.5 py-1.5 text-gray-800 break-all flex-1">
+              Webhook URL: {window.location.origin}/api/webhooks/messenger
+            </code>
+            <button
+              type="button"
+              onClick={() => void handleCopyWebhookUrl()}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-50 text-xs font-semibold text-amber-900 shrink-0"
+            >
+              <Copy size={13} />
+              Webhook কপি
+            </button>
+          </div>
+          <div className="pt-0.5">
+            <AppLink
+              to="/super-admin/settings"
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-900 hover:underline"
+            >
+              <ExternalLink size={12} />
+              অ্যাডমিন হলে সিস্টেম API সেটিংস খুলুন
+            </AppLink>
           </div>
         </div>
       )}
@@ -469,12 +596,12 @@ export function PagesView() {
         </div>
       )}
 
-      {/* Security & Phase 4 Scope Notice */}
+      {/* Security & Phase 5 Live Notice */}
       <div className="p-3.5 rounded-2xl bg-white border border-gray-200/80 text-xs text-gray-600 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-start sm:items-center gap-2">
           <ShieldCheck size={16} className="text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
           <span>
-            পেজ টোকেন সম্পূর্ণভাবে সার্ভারে AES-256-GCM এনক্রিপ্ট করে সংরক্ষিত থাকে — ব্রাউজার বা Firestore-এ কখনো পাঠানো হয় না। AI অটো-রিপ্লাই Phase 5-এ চালু হবে।
+            পেজ টোকেন সম্পূর্ণভাবে সার্ভারে AES-256-GCM এনক্রিপ্ট করে সংরক্ষিত থাকে — ব্রাউজার বা ক্লায়েন্ট Firestore-এ কখনো পাঠানো হয় না। সংযুক্ত পেজগুলোতে SalesPilot Groq AI অটো-রিপ্লাই আপনার সেটিংস অনুযায়ী কাজ করে।
           </span>
         </div>
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-gray-100 text-gray-600 font-semibold whitespace-nowrap shrink-0 self-start sm:self-center">
@@ -720,7 +847,7 @@ export function PagesView() {
                     </span>
                   </div>
 
-                  {/* Token health & AI Agent status */}
+                  {/* Token health, live stats & interactive AI Auto-Reply toggle */}
                   <div className="rounded-xl bg-gray-50 border border-gray-100 p-3 space-y-2 text-xs">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-gray-500 inline-flex items-center gap-1">
@@ -742,19 +869,64 @@ export function PagesView() {
                         {formatDateBn(page.connectedAt)}
                       </span>
                     </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-gray-200/70">
+                      <div className="rounded-lg bg-white border border-gray-100 px-2.5 py-1.5 flex items-center justify-between">
+                        <span className="text-gray-500">মোট চ্যাট</span>
+                        <span className="font-bold text-gray-900 tabular-nums">
+                          {pageStatsMap[page.pageId]?.totalConversations ?? 0}
+                        </span>
+                      </div>
+                      <div className="rounded-lg bg-white border border-gray-100 px-2.5 py-1.5 flex items-center justify-between">
+                        <span className="text-gray-500">অপঠিত</span>
+                        <span className="font-bold text-[#D9571A] tabular-nums">
+                          {pageStatsMap[page.pageId]?.unreadCount ?? 0}
+                        </span>
+                      </div>
+                    </div>
                     <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-gray-200/70">
-                      <span className="text-gray-500 inline-flex items-center gap-1">
-                        <Lock size={12} /> AI এজেন্ট স্ট্যাটাস:
+                      <span className="text-gray-700 font-semibold inline-flex items-center gap-1.5">
+                        {page.aiAgentEnabled && !isDisconnected ? (
+                          <Sparkles size={13} className="text-emerald-600" />
+                        ) : (
+                          <Lock size={12} className="text-gray-400" />
+                        )}
+                        AI অটো-রিপ্লাই
                       </span>
-                      <span className="font-semibold text-gray-600">
-                        নিষ্ক্রিয় (Phase 5-এ চালু হবে)
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`font-semibold ${
+                            !isDisconnected && page.aiAgentEnabled
+                              ? 'text-emerald-700'
+                              : 'text-gray-500'
+                          }`}
+                        >
+                          {!isDisconnected && page.aiAgentEnabled ? 'সক্রিয়' : 'বন্ধ'}
+                        </span>
+                        <ToggleSwitch
+                          checked={!isDisconnected && page.aiAgentEnabled}
+                          disabled={isDisconnected || togglingAiPageId === page.pageId}
+                          onChange={(val) => void handleTogglePageAI(page, val)}
+                          tone="emerald"
+                          size="sm"
+                          label={`Toggle AI auto-reply for ${page.pageName}`}
+                        />
+                      </div>
                     </div>
                   </div>
 
                   {/* Actions */}
                   <div className="pt-2 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {!isDisconnected && (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenPageSettings(page)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#FBCBB0] bg-[#FFF5EE] hover:bg-[#FDE7D8] font-semibold text-[#D9571A]"
+                        >
+                          <Sliders size={12} />
+                          AI সেটিংস
+                        </button>
+                      )}
                       {!isDisconnected && (
                         <button
                           type="button"
@@ -766,18 +938,21 @@ export function PagesView() {
                             size={12}
                             className={validatingPageId === page.pageId ? 'animate-spin' : ''}
                           />
-                          টোকেন যাচাই করুন
+                          টোকেন যাচাই
                         </button>
                       )}
-                      {needsReauth && (
-                        <button
-                          type="button"
-                          onClick={() => void handleStartOAuth()}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1877F2] hover:bg-[#1465D0] text-white font-semibold"
-                        >
-                          পুনরায় সংযোগ
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        disabled={connectingOAuth}
+                        onClick={() => void handleStartOAuth()}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold disabled:opacity-60 ${
+                          needsReauth
+                            ? 'bg-[#1877F2] hover:bg-[#1465D0] text-white'
+                            : 'border border-blue-200 bg-blue-50/70 hover:bg-blue-100/70 text-[#1877F2]'
+                        }`}
+                      >
+                        পুনরায় সংযোগ
+                      </button>
                     </div>
 
                     {!isDisconnected && (
@@ -941,6 +1116,169 @@ export function PagesView() {
             >
               বুঝেছি
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Per-Page AI Settings Modal */}
+      {settingsTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/45 backdrop-blur-[3px] modal-backdrop-enter">
+          <div className="bg-white rounded-2xl border border-gray-200 max-w-lg w-full p-6 shadow-xl space-y-4 modal-panel-enter max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-gray-900">
+                  “{settingsTarget.pageName}” — পেজভিত্তিক AI সেটিংস
+                </h3>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  খালি রাখলে আপনার ব্যবসার মূল AI Agent সেটিংস স্বয়ংক্রিয়ভাবে ব্যবহৃত হবে।
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSettingsTarget(null)}
+                className="p-1.5 rounded-lg text-gray-400 hover:bg-gray-100"
+                aria-label="বন্ধ করুন"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {loadingSettings || !pageSettingsDraft ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-sm text-gray-500">
+                <RefreshCw size={16} className="animate-spin text-[#D9571A]" />
+                <span>সেটিংস লোড হচ্ছে...</span>
+              </div>
+            ) : (
+              <form onSubmit={(e) => void handleSavePageSettings(e)} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    এই পেজের জন্য ব্যবসার নাম (ঐচ্ছিক)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={160}
+                    value={pageSettingsDraft.businessNameOverride}
+                    onChange={(e) =>
+                      setPageSettingsDraft({
+                        ...pageSettingsDraft,
+                        businessNameOverride: e.target.value,
+                      })
+                    }
+                    placeholder="যেমন: Fashion Hub BD"
+                    className="w-full px-3.5 py-2 rounded-xl border border-gray-200 bg-gray-50/50 text-sm outline-none focus:bg-white focus:border-[#D9571A]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    পেজভিত্তিক ওয়েলকাম মেসেজ (ঐচ্ছিক)
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={400}
+                    value={pageSettingsDraft.welcomeMessage}
+                    onChange={(e) =>
+                      setPageSettingsDraft({
+                        ...pageSettingsDraft,
+                        welcomeMessage: e.target.value,
+                      })
+                    }
+                    placeholder="আসসালামু আলাইকুম! আমাদের পেজে স্বাগতম..."
+                    className="w-full px-3.5 py-2 rounded-xl border border-gray-200 bg-gray-50/50 text-sm outline-none focus:bg-white focus:border-[#D9571A]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-gray-700 mb-1">
+                    কাস্টম সেলস নির্দেশনা (ঐচ্ছিক)
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={1000}
+                    value={pageSettingsDraft.customInstructions}
+                    onChange={(e) =>
+                      setPageSettingsDraft({
+                        ...pageSettingsDraft,
+                        customInstructions: e.target.value,
+                      })
+                    }
+                    placeholder="যেমন: এই পেজে শুধুমাত্র প্রিমিয়াম ক্যাটালগের পণ্য নিয়ে কথা বলবে..."
+                    className="w-full px-3.5 py-2 rounded-xl border border-gray-200 bg-gray-50/50 text-sm outline-none focus:bg-white focus:border-[#D9571A]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      রিপ্লাই বিলম্ব (Delay)
+                    </label>
+                    <select
+                      value={String(pageSettingsDraft.autoReplyDelaySec || 0)}
+                      onChange={(e) =>
+                        setPageSettingsDraft({
+                          ...pageSettingsDraft,
+                          autoReplyDelaySec: Number(e.target.value) || 0,
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-gray-200 bg-gray-50/50 text-sm outline-none focus:border-[#D9571A]"
+                    >
+                      <option value="0">তাৎক্ষণিক (0 সেকেন্ড)</option>
+                      <option value="2">২ সেকেন্ড</option>
+                      <option value="4">৪ সেকেন্ড</option>
+                      <option value="6">৬ সেকেন্ড</option>
+                      <option value="8">৮ সেকেন্ড</option>
+                      <option value="15">১৫ সেকেন্ড</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-gray-700 mb-1">
+                      অটো অর্ডার সংগ্রহ
+                    </label>
+                    <select
+                      value={
+                        pageSettingsDraft.autoCollectOrderOverride === undefined
+                          ? 'inherit'
+                          : pageSettingsDraft.autoCollectOrderOverride
+                          ? 'on'
+                          : 'off'
+                      }
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setPageSettingsDraft({
+                          ...pageSettingsDraft,
+                          autoCollectOrderOverride:
+                            v === 'inherit' ? undefined : v === 'on',
+                        });
+                      }}
+                      className="w-full px-3 py-2 rounded-xl border border-gray-200 bg-gray-50/50 text-sm outline-none focus:border-[#D9571A]"
+                    >
+                      <option value="inherit">মূল সেটিংস অনুসরণ করুন</option>
+                      <option value="on">এই পেজে চালু রাখুন</option>
+                      <option value="off">এই পেজে বন্ধ রাখুন</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-gray-100">
+                  <button
+                    type="button"
+                    disabled={savingSettings}
+                    onClick={() => setSettingsTarget(null)}
+                    className="px-4 py-2 rounded-xl border border-gray-200 text-sm font-semibold text-gray-700 hover:bg-gray-50"
+                  >
+                    বাতিল
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingSettings}
+                    className="px-5 py-2 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] text-white text-sm font-semibold disabled:opacity-60"
+                  >
+                    {savingSettings ? 'সংরক্ষণ হচ্ছে...' : 'সেটিংস সংরক্ষণ করুন'}
+                  </button>
+                </div>
+              </form>
+            )}
           </div>
         </div>
       )}

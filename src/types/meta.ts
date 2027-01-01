@@ -52,3 +52,14 @@ export interface ConnectedFacebookPage {
   connectedAt: string;
   updatedAt: string;
 }
+
+export interface PageAISettings {
+  pageId: string;
+  customInstructions: string;
+  welcomeMessage: string;
+  businessNameOverride: string;
+  autoReplyDelaySec: number;
+  autoCollectOrderOverride?: boolean;
+  updatedAt: string;
+}
+

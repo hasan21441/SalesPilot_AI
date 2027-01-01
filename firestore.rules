@@ -340,7 +340,7 @@ service cloud.firestore {
         && data.tokenSecretReference is string && data.tokenSecretReference.size() <= 128
         && data.tokenExpiresAt is string && data.tokenExpiresAt.size() <= 64
         && data.lastTokenValidationAt is string && data.lastTokenValidationAt.size() <= 64
-        && data.aiAgentEnabled == false
+        && data.aiAgentEnabled is bool
         && data.connectedAt is timestamp
         && data.updatedAt is timestamp;
     }

@@ -7,6 +7,14 @@ import {
   type EncryptedSecretPayload,
 } from './metaCrypto.ts';
 import { safeWriteFileAtomic } from './envConfig.ts';
+import {
+  fsDeleteDoc,
+  fsGetDoc,
+  fsPatchDoc,
+  getAdminContext,
+  sanitizeDocId,
+  type ServerFirestoreContext,
+} from './firestoreAdmin.ts';
 
 export type MetaConnectionStatus =
   | 'Connected'
@@ -100,6 +108,7 @@ export interface SavePageTokenInput {
   tokenExpiresAt: string;
   dataAccessExpiresAt: string;
   lastTokenValidationAt: string;
+  aiAgentEnabled?: boolean;
 }
 
 export class CrossTenantPageConflictError extends Error {
@@ -107,6 +116,64 @@ export class CrossTenantPageConflictError extends Error {
     super(`Facebook Page ${pageId} is already connected to another tenant.`);
     this.name = 'CrossTenantPageConflictError';
   }
+}
+
+function isEncryptedSecretPayload(val: unknown): val is EncryptedSecretPayload {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  return (
+    obj.alg === 'aes-256-gcm' &&
+    typeof obj.iv === 'string' &&
+    typeof obj.authTag === 'string' &&
+    typeof obj.ciphertext === 'string'
+  );
+}
+
+function normalizeConnectionStatus(raw: unknown): MetaConnectionStatus {
+  const allowed: MetaConnectionStatus[] = [
+    'Connected',
+    'Token Expired',
+    'Reauthorization Required',
+    'Permission Missing',
+    'Disconnected',
+  ];
+  return typeof raw === 'string' && allowed.includes(raw as MetaConnectionStatus)
+    ? (raw as MetaConnectionStatus)
+    : 'Reauthorization Required';
+}
+
+function parseDirectoryDoc(doc: Record<string, unknown>): VaultPageIndexRecord | null {
+  const pageId = typeof doc.pageId === 'string' ? doc.pageId.trim() : String(doc.__id || '').trim();
+  const tenantId = typeof doc.tenantId === 'string' ? doc.tenantId.trim() : '';
+  if (!pageId || !tenantId) return null;
+  const connectionStatus = normalizeConnectionStatus(doc.connectionStatus);
+  const aiAgentEnabled =
+    connectionStatus === 'Connected'
+      ? doc.aiAgentEnabled !== false
+      : Boolean(doc.aiAgentEnabled);
+  return {
+    pageId,
+    pageName: typeof doc.pageName === 'string' ? doc.pageName : 'Facebook Page',
+    pagePicture: typeof doc.pagePicture === 'string' ? doc.pagePicture : '',
+    pageCategory: typeof doc.pageCategory === 'string' ? doc.pageCategory : 'Facebook Page',
+    tenantId,
+    connectedBy: typeof doc.connectedBy === 'string' ? doc.connectedBy : '',
+    tokenSecretReference:
+      typeof doc.tokenSecretReference === 'string' ? doc.tokenSecretReference : '',
+    connectionStatus,
+    grantedPermissions: Array.isArray(doc.grantedPermissions)
+      ? doc.grantedPermissions.map(String)
+      : [],
+    pageTasks: Array.isArray(doc.pageTasks) ? doc.pageTasks.map(String) : [],
+    tokenExpiresAt: typeof doc.tokenExpiresAt === 'string' ? doc.tokenExpiresAt : 'unknown',
+    dataAccessExpiresAt:
+      typeof doc.dataAccessExpiresAt === 'string' ? doc.dataAccessExpiresAt : 'unknown',
+    lastTokenValidationAt:
+      typeof doc.lastTokenValidationAt === 'string' ? doc.lastTokenValidationAt : '',
+    aiAgentEnabled,
+    connectedAt: typeof doc.connectedAt === 'string' ? doc.connectedAt : '',
+    updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : '',
+  };
 }
 
 /**
@@ -159,7 +226,10 @@ export function saveEncryptedPageConnection(input: SavePageTokenInput): VaultPag
     tokenExpiresAt: input.tokenExpiresAt,
     dataAccessExpiresAt: input.dataAccessExpiresAt,
     lastTokenValidationAt: input.lastTokenValidationAt,
-    aiAgentEnabled: false, // Phase 4 strictly keeps AI disabled until Phase 5
+    aiAgentEnabled:
+      typeof input.aiAgentEnabled === 'boolean'
+        ? input.aiAgentEnabled
+        : input.connectionStatus === 'Connected',
     connectedAt:
       existing && existing.tenantId === input.tenantId && existing.connectionStatus !== 'Disconnected'
         ? existing.connectedAt
@@ -172,11 +242,129 @@ export function saveEncryptedPageConnection(input: SavePageTokenInput): VaultPag
   return record;
 }
 
+/**
+ * Persists encrypted Meta Page Access Token & server-only Page Directory in Firestore
+ * (`facebookPageDirectory/{pageId}` and `metaSecrets/{tokenSecretReference}`),
+ * both protected by `allow read, write: if false;` in `firestore.rules`.
+ */
+export async function syncPageVaultToFirestore(
+  pageRecord: VaultPageIndexRecord,
+  options?: {
+    ctx?: ServerFirestoreContext | null;
+    previousSecretReference?: string;
+    accessToken?: string;
+  }
+): Promise<boolean> {
+  const ctx = options?.ctx ?? (await getAdminContext().catch(() => null));
+  if (!ctx) return false;
+
+  const safePageId = sanitizeDocId(pageRecord.pageId);
+  const safeTenantId = sanitizeDocId(pageRecord.tenantId);
+
+  try {
+    await fsPatchDoc(ctx, `facebookPageDirectory/${safePageId}`, {
+      pageId: pageRecord.pageId,
+      pageName: pageRecord.pageName,
+      pagePicture: pageRecord.pagePicture,
+      pageCategory: pageRecord.pageCategory,
+      tenantId: safeTenantId,
+      connectedBy: pageRecord.connectedBy,
+      tokenSecretReference: pageRecord.tokenSecretReference,
+      connectionStatus: pageRecord.connectionStatus,
+      grantedPermissions: pageRecord.grantedPermissions,
+      pageTasks: pageRecord.pageTasks,
+      tokenExpiresAt: pageRecord.tokenExpiresAt,
+      dataAccessExpiresAt: pageRecord.dataAccessExpiresAt,
+      lastTokenValidationAt: pageRecord.lastTokenValidationAt,
+      aiAgentEnabled: Boolean(pageRecord.aiAgentEnabled),
+      connectedAt: pageRecord.connectedAt,
+      updatedAt: pageRecord.updatedAt,
+    });
+
+    const vault = readVault();
+    let secretRecord = pageRecord.tokenSecretReference
+      ? vault.secrets[pageRecord.tokenSecretReference]
+      : undefined;
+
+    if (!secretRecord && options?.accessToken && pageRecord.tokenSecretReference) {
+      secretRecord = {
+        tokenSecretReference: pageRecord.tokenSecretReference,
+        tenantId: safeTenantId,
+        pageId: pageRecord.pageId,
+        connectedBy: pageRecord.connectedBy,
+        encryptedToken: encryptSecret(options.accessToken),
+        tokenExpiresAt: pageRecord.tokenExpiresAt,
+        dataAccessExpiresAt: pageRecord.dataAccessExpiresAt,
+        updatedAt: pageRecord.updatedAt,
+      };
+    }
+
+    if (
+      pageRecord.connectionStatus !== 'Disconnected' &&
+      pageRecord.tokenSecretReference &&
+      secretRecord
+    ) {
+      const safeRef = sanitizeDocId(pageRecord.tokenSecretReference);
+      await fsPatchDoc(ctx, `metaSecrets/${safeRef}`, {
+        tokenSecretReference: secretRecord.tokenSecretReference,
+        tenantId: safeTenantId,
+        pageId: pageRecord.pageId,
+        connectedBy: secretRecord.connectedBy,
+        encryptedToken: secretRecord.encryptedToken,
+        tokenExpiresAt: secretRecord.tokenExpiresAt,
+        dataAccessExpiresAt: secretRecord.dataAccessExpiresAt,
+        updatedAt: secretRecord.updatedAt,
+      });
+    }
+
+    if (
+      options?.previousSecretReference &&
+      options.previousSecretReference !== pageRecord.tokenSecretReference
+    ) {
+      await fsDeleteDoc(
+        ctx,
+        `metaSecrets/${sanitizeDocId(options.previousSecretReference)}`
+      ).catch(() => {});
+    }
+
+    if (pageRecord.connectionStatus === 'Disconnected' && options?.previousSecretReference) {
+      await fsDeleteDoc(
+        ctx,
+        `metaSecrets/${sanitizeDocId(options.previousSecretReference)}`
+      ).catch(() => {});
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getPageIndexForTenant(tenantId: string, pageId: string): VaultPageIndexRecord | null {
   const vault = readVault();
   const entry = vault.pageIndex[pageId];
   if (!entry || entry.tenantId !== tenantId) return null;
   return entry;
+}
+
+export async function getPageIndexForTenantWithFirestore(
+  tenantId: string,
+  pageId: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<VaultPageIndexRecord | null> {
+  const local = getPageIndexForTenant(tenantId, pageId);
+  if (local) return local;
+
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+  if (!adminCtx) return null;
+
+  const dirDoc = await fsGetDoc(adminCtx, `facebookPageDirectory/${sanitizeDocId(pageId)}`).catch(
+    () => null
+  );
+  if (!dirDoc) return null;
+  const parsed = parseDirectoryDoc(dirDoc);
+  if (!parsed || parsed.tenantId !== tenantId) return null;
+  return parsed;
 }
 
 export function listSafePagesForTenant(tenantId: string): VaultPageIndexRecord[] {
@@ -208,27 +396,295 @@ export function getDecryptedPageTokenForTenant(tenantId: string, pageId: string)
   return decryptSecret(secret.encryptedToken);
 }
 
+/**
+ * Fetches & decrypts the Facebook Page Access Token from Firestore (`facebookPageDirectory` +
+ * `metaSecrets`), falling back to the local encrypted vault and lazily hydrating Firestore.
+ * Supports:
+ * 1) Encrypted AES-256-GCM token in `metaSecrets/{tokenSecretReference}`
+ * 2) Direct encrypted token stored on `metaSecrets/{pageId}` (optional fallback)
+ * 3) Local `.data/meta-token-vault.json` encrypted vault
+ */
+export async function getDecryptedPageTokenWithFirestore(
+  tenantId: string,
+  pageId: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<string | null> {
+  const safeTenantId = sanitizeDocId(tenantId);
+  const safePageId = sanitizeDocId(pageId);
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+
+  // 1. Primary Firestore server-only secret lookup (multi-instance / serverless safe)
+  if (adminCtx) {
+    try {
+      const dirDoc = await fsGetDoc(adminCtx, `facebookPageDirectory/${safePageId}`);
+      const parsedDir = dirDoc ? parseDirectoryDoc(dirDoc) : null;
+      if (parsedDir && parsedDir.tenantId === safeTenantId && parsedDir.tokenSecretReference) {
+        const secDoc = await fsGetDoc(
+          adminCtx,
+          `metaSecrets/${sanitizeDocId(parsedDir.tokenSecretReference)}`
+        );
+        if (
+          secDoc &&
+          String(secDoc.tenantId || '') === safeTenantId &&
+          String(secDoc.pageId || '') === pageId &&
+          isEncryptedSecretPayload(secDoc.encryptedToken)
+        ) {
+          return decryptSecret(secDoc.encryptedToken);
+        }
+      }
+
+      // Defensive fallback if stored under metaSecrets/{pageId}
+      const pageSecDoc = await fsGetDoc(adminCtx, `metaSecrets/${safePageId}`);
+      if (
+        pageSecDoc &&
+        String(pageSecDoc.tenantId || '') === safeTenantId &&
+        isEncryptedSecretPayload(pageSecDoc.encryptedToken)
+      ) {
+        return decryptSecret(pageSecDoc.encryptedToken);
+      }
+    } catch (err) {
+      // If decryption fails due to bad key, bubble up clearly; otherwise try local vault fallback
+      if (err instanceof Error && err.name === 'MissingEncryptionKeyError') {
+        throw err;
+      }
+    }
+  }
+
+  // 2. Local encrypted vault fallback (plus lazy backfill to Firestore when Admin SDK is available)
+  const localToken = getDecryptedPageTokenForTenant(tenantId, pageId);
+  if (localToken && adminCtx) {
+    const localEntry = getPageIndexForTenant(tenantId, pageId);
+    if (localEntry) {
+      void syncPageVaultToFirestore(localEntry, { ctx: adminCtx }).catch(() => {});
+    }
+  }
+  return localToken;
+}
+
 export function updatePageValidationRecord(
   tenantId: string,
   pageId: string,
   patch: Partial<
     Pick<
       VaultPageIndexRecord,
-      'connectionStatus' | 'grantedPermissions' | 'pageTasks' | 'tokenExpiresAt' | 'dataAccessExpiresAt' | 'lastTokenValidationAt' | 'pageName' | 'pagePicture'
+      | 'connectionStatus'
+      | 'grantedPermissions'
+      | 'pageTasks'
+      | 'tokenExpiresAt'
+      | 'dataAccessExpiresAt'
+      | 'lastTokenValidationAt'
+      | 'pageName'
+      | 'pagePicture'
+      | 'aiAgentEnabled'
     >
   >
 ): VaultPageIndexRecord | null {
   const vault = readVault();
   const entry = vault.pageIndex[pageId];
   if (!entry || entry.tenantId !== tenantId) return null;
+  const nextStatus = patch.connectionStatus ?? entry.connectionStatus;
   const updated: VaultPageIndexRecord = {
     ...entry,
     ...patch,
-    aiAgentEnabled: false,
+    aiAgentEnabled:
+      typeof patch.aiAgentEnabled === 'boolean'
+        ? patch.aiAgentEnabled
+        : nextStatus === 'Connected'
+        ? entry.aiAgentEnabled
+        : false,
     updatedAt: new Date().toISOString(),
   };
   vault.pageIndex[pageId] = updated;
   writeVault(vault);
+  return updated;
+}
+
+export async function updatePageValidationRecordWithFirestore(
+  tenantId: string,
+  pageId: string,
+  patch: Partial<
+    Pick<
+      VaultPageIndexRecord,
+      | 'connectionStatus'
+      | 'grantedPermissions'
+      | 'pageTasks'
+      | 'tokenExpiresAt'
+      | 'dataAccessExpiresAt'
+      | 'lastTokenValidationAt'
+      | 'pageName'
+      | 'pagePicture'
+      | 'aiAgentEnabled'
+    >
+  >,
+  ctx?: ServerFirestoreContext | null
+): Promise<VaultPageIndexRecord | null> {
+  let updated = updatePageValidationRecord(tenantId, pageId, patch);
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+
+  if (!updated && adminCtx) {
+    const dirEntry = await getPageIndexForTenantWithFirestore(tenantId, pageId, adminCtx);
+    if (dirEntry) {
+      const nextStatus = patch.connectionStatus ?? dirEntry.connectionStatus;
+      updated = {
+        ...dirEntry,
+        ...patch,
+        aiAgentEnabled:
+          typeof patch.aiAgentEnabled === 'boolean'
+            ? patch.aiAgentEnabled
+            : nextStatus === 'Connected'
+            ? dirEntry.aiAgentEnabled
+            : false,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  if (updated && adminCtx) {
+    await syncPageVaultToFirestore(updated, { ctx: adminCtx }).catch(() => {});
+  }
+  return updated;
+}
+
+export interface PageAISettings {
+  pageId: string;
+  tenantId: string;
+  customInstructions: string;
+  welcomeMessage: string;
+  businessNameOverride: string;
+  autoReplyDelaySec: number;
+  autoCollectOrderOverride?: boolean;
+  updatedAt: string;
+}
+
+function getPageSettingsDiskPath(): string {
+  return path.resolve(process.cwd(), '.data', 'meta-page-settings.json');
+}
+
+function readPageSettingsDisk(): Record<string, PageAISettings> {
+  try {
+    const p = getPageSettingsDiskPath();
+    if (fs.existsSync(p)) {
+      return JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, PageAISettings>;
+    }
+  } catch {
+    // Disk fallback
+  }
+  return {};
+}
+
+function writePageSettingsDisk(data: Record<string, PageAISettings>): void {
+  try {
+    safeWriteFileAtomic(getPageSettingsDiskPath(), JSON.stringify(data, null, 2));
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function getPageAISettingsWithFirestore(
+  tenantId: string,
+  pageId: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<PageAISettings> {
+  const safePageId = sanitizeDocId(pageId);
+  const disk = readPageSettingsDisk();
+  const local = disk[pageId];
+
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+  if (adminCtx) {
+    try {
+      const dirDoc = await fsGetDoc(adminCtx, `facebookPageDirectory/${safePageId}`);
+      if (
+        dirDoc &&
+        String(dirDoc.tenantId || '') === tenantId &&
+        typeof dirDoc.pageSettings === 'object' &&
+        dirDoc.pageSettings
+      ) {
+        const s = dirDoc.pageSettings as Record<string, unknown>;
+        const settings: PageAISettings = {
+          pageId,
+          tenantId,
+          customInstructions: typeof s.customInstructions === 'string' ? s.customInstructions : '',
+          welcomeMessage: typeof s.welcomeMessage === 'string' ? s.welcomeMessage : '',
+          businessNameOverride: typeof s.businessNameOverride === 'string' ? s.businessNameOverride : '',
+          autoReplyDelaySec: typeof s.autoReplyDelaySec === 'number' ? Math.min(15, Math.max(0, s.autoReplyDelaySec)) : 0,
+          autoCollectOrderOverride: typeof s.autoCollectOrderOverride === 'boolean' ? s.autoCollectOrderOverride : undefined,
+          updatedAt: typeof s.updatedAt === 'string' ? s.updatedAt : '',
+        };
+        disk[pageId] = settings;
+        writePageSettingsDisk(disk);
+        return settings;
+      }
+    } catch {
+      // Fall through to local
+    }
+  }
+
+  if (local && local.tenantId === tenantId) {
+    return local;
+  }
+
+  return {
+    pageId,
+    tenantId,
+    customInstructions: '',
+    welcomeMessage: '',
+    businessNameOverride: '',
+    autoReplyDelaySec: 0,
+    updatedAt: '',
+  };
+}
+
+export async function savePageAISettingsWithFirestore(
+  tenantId: string,
+  pageId: string,
+  patch: Partial<Omit<PageAISettings, 'pageId' | 'tenantId' | 'updatedAt'>>,
+  ctx?: ServerFirestoreContext | null
+): Promise<PageAISettings> {
+  const current = await getPageAISettingsWithFirestore(tenantId, pageId, ctx);
+  const updated: PageAISettings = {
+    pageId,
+    tenantId,
+    customInstructions:
+      typeof patch.customInstructions === 'string'
+        ? patch.customInstructions.slice(0, 1000)
+        : current.customInstructions,
+    welcomeMessage:
+      typeof patch.welcomeMessage === 'string'
+        ? patch.welcomeMessage.slice(0, 400)
+        : current.welcomeMessage,
+    businessNameOverride:
+      typeof patch.businessNameOverride === 'string'
+        ? patch.businessNameOverride.slice(0, 160)
+        : current.businessNameOverride,
+    autoReplyDelaySec:
+      typeof patch.autoReplyDelaySec === 'number'
+        ? Math.min(15, Math.max(0, Math.round(patch.autoReplyDelaySec)))
+        : current.autoReplyDelaySec,
+    autoCollectOrderOverride:
+      typeof patch.autoCollectOrderOverride === 'boolean'
+        ? patch.autoCollectOrderOverride
+        : current.autoCollectOrderOverride,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const disk = readPageSettingsDisk();
+  disk[pageId] = updated;
+  writePageSettingsDisk(disk);
+
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+  if (adminCtx) {
+    const safePageId = sanitizeDocId(pageId);
+    const existingDir = await fsGetDoc(adminCtx, `facebookPageDirectory/${safePageId}`).catch(() => null);
+    if (existingDir && existingDir.tenantId && String(existingDir.tenantId) !== tenantId) {
+      throw new CrossTenantPageConflictError(pageId);
+    }
+    await fsPatchDoc(adminCtx, `facebookPageDirectory/${safePageId}`, {
+      tenantId,
+      pageSettings: updated,
+      updatedAt: updated.updatedAt,
+    }).catch(() => {});
+  }
+
   return updated;
 }
 
@@ -262,19 +718,60 @@ export function disconnectPageTokenForTenant(
   return updated;
 }
 
-/**
- * Phase 5 Messenger Webhook preparation helper.
- * Resolves which tenant owns an incoming `pageId`, its connection status, and provides
- * a lazy server-only token decryptor. Does NOT activate any webhook or AI reply in Phase 4.
- */
-export function resolvePageForWebhook(pageId: string): {
+export async function disconnectPageTokenWithFirestore(
+  tenantId: string,
+  pageId: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<VaultPageIndexRecord | null> {
+  const vault = readVault();
+  const existingLocal = vault.pageIndex[pageId];
+  let previousSecretReference =
+    existingLocal && existingLocal.tenantId === tenantId
+      ? existingLocal.tokenSecretReference
+      : '';
+
+  let updated = disconnectPageTokenForTenant(tenantId, pageId);
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+
+  if (!updated && adminCtx) {
+    const dirEntry = await getPageIndexForTenantWithFirestore(tenantId, pageId, adminCtx);
+    if (dirEntry) {
+      previousSecretReference = dirEntry.tokenSecretReference;
+      const nowIso = new Date().toISOString();
+      updated = {
+        ...dirEntry,
+        tokenSecretReference: '',
+        connectionStatus: 'Disconnected',
+        aiAgentEnabled: false,
+        lastTokenValidationAt: nowIso,
+        updatedAt: nowIso,
+      };
+    }
+  }
+
+  if (updated && adminCtx) {
+    await syncPageVaultToFirestore(updated, {
+      ctx: adminCtx,
+      previousSecretReference,
+    }).catch(() => {});
+  }
+  return updated;
+}
+
+export interface WebhookResolvedPage {
   pageId: string;
   tenantId: string;
   pageName: string;
   tokenSecretReference: string;
   connectionStatus: MetaConnectionStatus;
+  aiAgentEnabled: boolean;
   getDecryptedAccessToken: () => string | null;
-} | null {
+}
+
+/**
+ * Synchronous local-vault lookup for incoming webhook pageId.
+ */
+export function resolvePageForWebhook(pageId: string): WebhookResolvedPage | null {
   const vault = readVault();
   const entry = vault.pageIndex[pageId];
   if (!entry || entry.connectionStatus === 'Disconnected') return null;
@@ -284,8 +781,55 @@ export function resolvePageForWebhook(pageId: string): {
     pageName: entry.pageName,
     tokenSecretReference: entry.tokenSecretReference,
     connectionStatus: entry.connectionStatus,
+    aiAgentEnabled:
+      entry.connectionStatus === 'Connected' ? entry.aiAgentEnabled !== false : Boolean(entry.aiAgentEnabled),
     getDecryptedAccessToken: () => getDecryptedPageTokenForTenant(entry.tenantId, entry.pageId),
   };
+}
+
+/**
+ * Firestore-backed + local-vault webhook resolver.
+ * Resolves the owning tenant & connection status from `facebookPageDirectory/{pageId}` in
+ * Firestore (or local vault fallback), ensuring multi-instance webhook reliability.
+ */
+export async function resolvePageForWebhookWithFirestore(
+  pageId: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<WebhookResolvedPage | null> {
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+  if (adminCtx) {
+    try {
+      const dirDoc = await fsGetDoc(adminCtx, `facebookPageDirectory/${sanitizeDocId(pageId)}`);
+      if (dirDoc) {
+        const parsed = parseDirectoryDoc(dirDoc);
+        if (parsed && parsed.connectionStatus !== 'Disconnected') {
+          return {
+            pageId: parsed.pageId,
+            tenantId: parsed.tenantId,
+            pageName: parsed.pageName,
+            tokenSecretReference: parsed.tokenSecretReference,
+            connectionStatus: parsed.connectionStatus,
+            aiAgentEnabled: parsed.aiAgentEnabled,
+            getDecryptedAccessToken: () => getDecryptedPageTokenForTenant(parsed.tenantId, parsed.pageId),
+          };
+        }
+        if (parsed && parsed.connectionStatus === 'Disconnected') {
+          return null;
+        }
+      }
+    } catch {
+      // Fall through to local vault
+    }
+  }
+
+  const localResolved = resolvePageForWebhook(pageId);
+  if (localResolved && adminCtx) {
+    const localEntry = readVault().pageIndex[pageId];
+    if (localEntry) {
+      void syncPageVaultToFirestore(localEntry, { ctx: adminCtx }).catch(() => {});
+    }
+  }
+  return localResolved;
 }
 
 /**
@@ -318,7 +862,8 @@ export function listAllSafePagesForSuperAdmin(): Array<{
       grantedPermissions: entry.grantedPermissions,
       tokenExpiresAt: entry.tokenExpiresAt,
       lastTokenValidationAt: entry.lastTokenValidationAt,
-      aiAgentEnabled: Boolean(entry.aiAgentEnabled),
+      aiAgentEnabled:
+        entry.connectionStatus === 'Connected' ? entry.aiAgentEnabled !== false : Boolean(entry.aiAgentEnabled),
       connectedAt: entry.connectedAt,
       updatedAt: entry.updatedAt,
     }))

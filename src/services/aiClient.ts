@@ -39,6 +39,7 @@ export async function generateLiveAIReply(params: {
   knowledgeBase: KnowledgeBaseData;
   history?: Array<{ sender: 'customer' | 'ai' | 'agent'; text: string }>;
   channel?: 'messenger' | 'whatsapp' | 'instagram' | 'web_chat';
+  pageId?: string;
   signal?: AbortSignal;
 }): Promise<GenerateReplyResponse> {
   const res = await fetchWithFirebaseAuth(
@@ -51,6 +52,7 @@ export async function generateLiveAIReply(params: {
       businessName: params.businessName,
       message: params.message,
       channel: params.channel ?? 'messenger',
+      pageId: params.pageId,
       language: params.aiConfig.language,
       tone: params.aiConfig.tone,
       welcomeMessage: params.aiConfig.welcomeMessage,

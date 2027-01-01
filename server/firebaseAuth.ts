@@ -352,7 +352,7 @@ export async function syncFacebookPageMetadataToFirestore(
     tokenSecretReference: { stringValue: meta.tokenSecretReference.slice(0, 128) },
     tokenExpiresAt: { stringValue: meta.tokenExpiresAt.slice(0, 64) },
     lastTokenValidationAt: { stringValue: meta.lastTokenValidationAt.slice(0, 64) },
-    aiAgentEnabled: { booleanValue: false }, // Phase 4 strictly keeps AI disabled until Phase 5
+    aiAgentEnabled: { booleanValue: Boolean(meta.aiAgentEnabled) },
     connectedAt: { timestampValue: existingConnectedAt || nowIso },
     updatedAt: { timestampValue: nowIso },
   };

@@ -439,7 +439,7 @@ export function AIAgentView() {
 
       {/* Main Responsive Split */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        {/* Interactive Live Gemini Chat Training Console */}
+        {/* Interactive Live SalesPilot Groq AI Chat Training Console */}
         <section className="xl:col-span-6 bg-white rounded-2xl border border-gray-200/90 flex flex-col min-h-[580px]">
           {/* Segmented Mode Toggle: টেস্ট | শেখান */}
           <div className="p-3 border-b border-gray-100">
@@ -810,6 +810,29 @@ export function AIAgentView() {
                 size="sm"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-700 mb-1.5">
+              অটো-রিপ্লাই বিলম্ব (Reply Delay)
+            </label>
+            <select
+              value={String(aiConfig.autoReplyDelaySec ?? 0)}
+              onChange={(e) =>
+                setAiConfig({
+                  ...aiConfig,
+                  autoReplyDelaySec: Number(e.target.value) || 0,
+                })
+              }
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-50/50 text-sm outline-none focus:border-[#D9571A]"
+            >
+              <option value="0">তাৎক্ষণিক (0 সেকেন্ড)</option>
+              <option value="2">২ সেকেন্ড (স্বাভাবিক)</option>
+              <option value="4">৪ সেকেন্ড</option>
+              <option value="6">৬ সেকেন্ড</option>
+              <option value="8">৮ সেকেন্ড</option>
+              <option value="15">১৫ সেকেন্ড</option>
+            </select>
           </div>
 
           <div>

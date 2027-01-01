@@ -54,6 +54,7 @@ export interface ServerAIPersonality {
   responseLength: 'short' | 'medium' | 'detailed';
   autoCollectOrder: boolean;
   takeoverKeywords: string;
+  autoReplyDelaySec: number;
 }
 
 export interface ServerKnowledgeBase {
@@ -517,6 +518,7 @@ export async function loadTenantAIContext(
     responseLength,
     autoCollectOrder: aiAgentDoc ? aiAgentDoc.autoCollectOrder !== false : true,
     takeoverKeywords: asStr(aiAgentDoc?.takeoverKeywords, ''),
+    autoReplyDelaySec: Math.min(15, Math.max(0, asNum(aiAgentDoc?.autoReplyDelaySec, 0))),
   };
 
   const delivery: ServerDeliverySettings = {
@@ -628,6 +630,44 @@ export async function loadTenantAIContext(
     delivery,
     products,
     knowledgeBase,
+  };
+}
+
+export function applyPageSettingsToTenantContext(
+  ctx: ServerTenantAIContext,
+  pageSettings?: {
+    customInstructions?: string;
+    welcomeMessage?: string;
+    businessNameOverride?: string;
+    autoReplyDelaySec?: number;
+    autoCollectOrderOverride?: boolean;
+  } | null
+): ServerTenantAIContext {
+  if (!pageSettings) return ctx;
+  const mergedBusinessName = pageSettings.businessNameOverride?.trim() || ctx.businessName;
+  const pageInstructions = pageSettings.customInstructions?.trim() || '';
+  const mergedInstructions = pageInstructions
+    ? [ctx.personality.customInstructions, `[Page "${mergedBusinessName}" custom instruction: ${pageInstructions}]`]
+        .filter(Boolean)
+        .join('\n\n')
+    : ctx.personality.customInstructions;
+
+  return {
+    ...ctx,
+    businessName: mergedBusinessName,
+    personality: {
+      ...ctx.personality,
+      greetingMessage: pageSettings.welcomeMessage?.trim() || ctx.personality.greetingMessage,
+      customInstructions: mergedInstructions,
+      autoReplyDelaySec:
+        typeof pageSettings.autoReplyDelaySec === 'number'
+          ? Math.min(15, Math.max(0, pageSettings.autoReplyDelaySec))
+          : ctx.personality.autoReplyDelaySec,
+      autoCollectOrder:
+        typeof pageSettings.autoCollectOrderOverride === 'boolean'
+          ? pageSettings.autoCollectOrderOverride
+          : ctx.personality.autoCollectOrder,
+    },
   };
 }
 

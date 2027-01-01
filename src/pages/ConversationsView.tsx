@@ -48,6 +48,7 @@ interface EnrichedChatMessage extends ChatMessage {
   deliveryStatus?: 'received' | 'sent' | 'failed' | 'pending';
   errorCode?: string;
   orderCreatedId?: string;
+  timestampIso?: string;
 }
 
 interface EnrichedThread extends ConversationThread {
@@ -87,6 +88,7 @@ export function ConversationsView() {
     user,
     isCloudSynced,
     tenant,
+    facebookPages,
     conversations,
     setConversations,
     orders,
@@ -99,6 +101,7 @@ export function ConversationsView() {
   const isLiveMode = Boolean(user && isCloudSynced);
   const [activeTab, setActiveTab] = useState<InboxTab>('messages');
   const [platformFilter, setPlatformFilter] = useState<'all' | ChannelType>('all');
+  const [selectedPageId, setSelectedPageId] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(conversations[0]?.id || '');
   const [mobileShowChat, setMobileShowChat] = useState(false);
@@ -120,10 +123,12 @@ export function ConversationsView() {
     return () => window.clearInterval(timer);
   }, []);
 
-  const refreshLiveConversations = useCallback(async () => {
+  const refreshLiveConversations = useCallback(async (opts?: { silent?: boolean }) => {
     if (!user || !isCloudSynced) return;
-    setLoadingLive(true);
-    setLiveError('');
+    if (!opts?.silent) {
+      setLoadingLive(true);
+      setLiveError('');
+    }
     try {
       const list = await listLiveConversations(user.uid);
       setLiveConversations(list);
@@ -132,9 +137,13 @@ export function ConversationsView() {
         return list[0]?.conversationId || '';
       });
     } catch {
-      setLiveError('Messenger কথোপকথন লোড করা যায়নি। আবার চেষ্টা করুন।');
+      if (!opts?.silent) {
+        setLiveError('Messenger কথোপকথন লোড করা যায়নি। আবার চেষ্টা করুন।');
+      }
     } finally {
-      setLoadingLive(false);
+      if (!opts?.silent) {
+        setLoadingLive(false);
+      }
     }
   }, [user, isCloudSynced]);
 
@@ -147,6 +156,28 @@ export function ConversationsView() {
       setSelectedId(conversations[0]?.id || '');
     }
   }, [isLiveMode, user?.uid, refreshLiveConversations]);
+
+  // Silent 12s auto-refresh + window focus sync in live mode
+  useEffect(() => {
+    if (!isLiveMode || !user) return;
+    const poll = () => {
+      void refreshLiveConversations({ silent: true });
+      if (selectedId) {
+        void listLiveConversationMessages(user.uid, selectedId)
+          .then((msgs) => {
+            setLiveMessagesMap((prev) => ({ ...prev, [selectedId]: msgs }));
+          })
+          .catch(() => {});
+      }
+    };
+    const interval = window.setInterval(poll, 12000);
+    const onFocus = () => poll();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [isLiveMode, user, selectedId, refreshLiveConversations]);
 
   useEffect(() => {
     if (!isLiveMode || !user || !selectedId) return;
@@ -165,6 +196,29 @@ export function ConversationsView() {
     };
   }, [isLiveMode, user, selectedId]);
 
+  const pageMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of facebookPages) {
+      if (p.pageId && p.pageName) map.set(p.pageId, p.pageName);
+    }
+    return map;
+  }, [facebookPages]);
+
+  const availablePages = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of facebookPages) {
+      if (p.pageId && p.connectionStatus !== 'Disconnected') {
+        map.set(p.pageId, p.pageName || `Facebook Page (${p.pageId.slice(-6)})`);
+      }
+    }
+    for (const c of liveConversations) {
+      if (c.pageId && !map.has(c.pageId)) {
+        map.set(c.pageId, pageMap.get(c.pageId) || `Facebook Page (${c.pageId.slice(-6)})`);
+      }
+    }
+    return Array.from(map.entries()).map(([pageId, pageName]) => ({ pageId, pageName }));
+  }, [facebookPages, liveConversations, pageMap]);
+
   const effectiveConversations: EnrichedThread[] = useMemo(() => {
     if (!isLiveMode) {
       return conversations.map((c) => ({
@@ -177,6 +231,8 @@ export function ConversationsView() {
       const countdown = formatTakeoverCountdown(c.humanTakeoverUntil, nowMs);
       const isTakeover = Boolean(countdown);
       const isPaused = !c.aiEnabled || isTakeover;
+      const resolvedPageName =
+        pageMap.get(c.pageId) || (c.pageId ? `Facebook Page (${c.pageId.slice(-6)})` : 'Facebook Page');
       return {
         id: c.conversationId,
         tenantId: c.tenantId,
@@ -186,7 +242,7 @@ export function ConversationsView() {
         phone: c.phone || 'এখনো পাওয়া যায়নি',
         address: c.address || 'এখনো পাওয়া যায়নি',
         channel: 'facebook' as ChannelType,
-        pageName: `Facebook Page (${c.pageId.slice(-6)})`,
+        pageName: resolvedPageName,
         lastMessage: c.lastMessageText || 'কোনো মেসেজ নেই',
         timeLabel: formatTimeBn(c.lastMessageAt),
         unreadCount: c.unreadCount,
@@ -205,6 +261,7 @@ export function ConversationsView() {
           sender: m.senderType === 'ai' ? 'ai' : m.senderType === 'human' ? 'agent' : 'customer',
           text: m.text,
           timestamp: formatTimeBn(m.timestamp),
+          timestampIso: m.timestamp,
           aiGenerated: m.aiGenerated,
           deliveryStatus: m.deliveryStatus,
           errorCode: m.errorCode,
@@ -216,11 +273,12 @@ export function ConversationsView() {
         humanTakeoverUntil: c.humanTakeoverUntil,
       };
     });
-  }, [isLiveMode, conversations, liveConversations, liveMessagesMap, nowMs]);
+  }, [isLiveMode, conversations, liveConversations, liveMessagesMap, nowMs, pageMap]);
 
   const filtered = useMemo(() => {
     return effectiveConversations.filter((c) => {
       if (platformFilter !== 'all' && c.channel !== platformFilter) return false;
+      if (isLiveMode && selectedPageId !== 'all' && c.livePageId !== selectedPageId) return false;
       if (activeTab === 'pending' && c.unreadCount === 0 && c.category !== 'pending') return false;
       if (activeTab === 'tickets' && c.category !== 'tickets') return false;
       if (activeTab === 'comments' && c.category !== 'comments') return false;
@@ -229,18 +287,30 @@ export function ConversationsView() {
         return (
           c.customerName.toLowerCase().includes(q) ||
           c.lastMessage.toLowerCase().includes(q) ||
+          c.pageName.toLowerCase().includes(q) ||
           c.phone.includes(q)
         );
       }
       return true;
     });
-  }, [effectiveConversations, activeTab, platformFilter, searchQuery]);
+  }, [effectiveConversations, activeTab, platformFilter, selectedPageId, isLiveMode, searchQuery]);
 
   const activeThread =
     effectiveConversations.find((c) => c.id === selectedId) || filtered[0] || effectiveConversations[0];
 
   const activeCountdown = formatTakeoverCountdown(activeThread?.humanTakeoverUntil, nowMs);
   const activeMessageCount = (activeThread?.liveMessages || activeThread?.messages || []).length;
+
+  const isOutside24hWindow = useMemo(() => {
+    if (!isLiveMode || !activeThread?.liveMessages?.length) return false;
+    const lastCustomer = [...activeThread.liveMessages]
+      .reverse()
+      .find((m) => m.sender === 'customer' && m.timestampIso);
+    if (!lastCustomer?.timestampIso) return false;
+    const ts = Date.parse(lastCustomer.timestampIso);
+    if (!Number.isFinite(ts)) return false;
+    return nowMs - ts > 24 * 60 * 60 * 1000;
+  }, [isLiveMode, activeThread, nowMs]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -389,6 +459,7 @@ export function ConversationsView() {
       const result = await generateLiveAIReply({
         businessName: tenant.businessName,
         message: lastCustomer,
+        pageId: activeThread.livePageId,
         aiConfig,
         products,
         knowledgeBase,
@@ -585,6 +656,25 @@ export function ConversationsView() {
                 <Phone size={17} className="text-emerald-600" />
               </button>
             </div>
+
+            {/* Connected Page Filter (Unified Inbox across multiple pages) */}
+            {isLiveMode && availablePages.length > 0 && (
+              <div>
+                <select
+                  aria-label="Filter by connected Facebook Page"
+                  value={selectedPageId}
+                  onChange={(e) => setSelectedPageId(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-xl border border-gray-200 bg-gray-50 text-xs font-semibold text-gray-800 outline-none focus:border-[#D9571A]"
+                >
+                  <option value="all">সব সংযুক্ত পেজ ({availablePages.length}টি)</option>
+                  {availablePages.map((p) => (
+                    <option key={p.pageId} value={p.pageId}>
+                      {p.pageName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto divide-y divide-gray-100">
@@ -628,7 +718,12 @@ export function ConversationsView() {
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2 mt-0.5">
-                        <p className="text-xs text-gray-600 truncate">{conv.lastMessage}</p>
+                        <p className="text-xs text-gray-600 truncate">
+                          {isLiveMode && availablePages.length > 1 ? (
+                            <span className="text-[#1877F2] font-medium">{conv.pageName} · </span>
+                          ) : null}
+                          {conv.lastMessage}
+                        </p>
                         {conv.pauseReason === 'insufficient_credits' ? (
                           <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold shrink-0">
                             ক্রেডিট শেষ
@@ -727,6 +822,15 @@ export function ConversationsView() {
                   >
                     ক্রেডিট কিনুন
                   </AppLink>
+                </div>
+              )}
+
+              {isOutside24hWindow && (
+                <div className="px-4 py-2 bg-amber-50 border-b border-amber-200 flex items-center gap-2 text-xs text-amber-900">
+                  <Clock size={14} className="shrink-0 text-amber-700" />
+                  <span>
+                    সতর্কতা: কাস্টমারের সর্বশেষ মেসেজের ২৪ ঘণ্টা পার হয়েছে। Meta নীতির কারণে সাধারণ Messenger রিপ্লাই ডেলিভারি নাও হতে পারে।
+                  </span>
                 </div>
               )}
 

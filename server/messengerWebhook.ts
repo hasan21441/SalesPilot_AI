@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  applyPageSettingsToTenantContext,
   buildConversationId,
   claimWebhookEventId,
   fsPatchDoc,
@@ -17,7 +18,7 @@ import {
   isGroqConfigured,
   isOpenAIConfigured,
 } from './aiProvider.ts';
-import { getPlatformCredential } from './platformSecretsVault.ts';
+import { getPlatformCredential, hydratePlatformSecretsFromFirestore } from './platformSecretsVault.ts';
 import { getDefaultAIProviderSettings } from './aiProviderConfig.ts';
 import { getRuntimeAppUrl } from './envConfig.ts';
 import {
@@ -25,7 +26,10 @@ import {
   lookupApiSentMessage,
   sendMessengerTextMessage,
 } from './messengerService.ts';
-import { resolvePageForWebhook } from './metaTokenVault.ts';
+import {
+  getPageAISettingsWithFirestore,
+  resolvePageForWebhookWithFirestore,
+} from './metaTokenVault.ts';
 import {
   extractCommentEventsFromWebhook,
   processFeedCommentEvent,
@@ -255,8 +259,17 @@ async function handleSingleMessagingEvent(
     return;
   }
 
-  // Resolve owning tenant strictly via server-side Page vault directory
-  const resolvedPage = resolvePageForWebhook(pageId);
+  const adminCtx = await getAdminContext().catch((err) => {
+    logEvent({
+      outcome: 'admin_firestore_auth_error',
+      pageId,
+      error: err instanceof Error ? err.message.slice(0, 120) : 'unknown',
+    });
+    return null;
+  });
+
+  // Resolve owning tenant strictly via Firestore-backed Page vault directory
+  const resolvedPage = await resolvePageForWebhookWithFirestore(pageId, adminCtx);
   if (!resolvedPage) {
     logEvent({ outcome: 'unregistered_page', pageId });
     return;
@@ -271,16 +284,6 @@ async function handleSingleMessagingEvent(
     });
     return;
   }
-
-  const adminCtx = await getAdminContext().catch((err) => {
-    logEvent({
-      outcome: 'admin_firestore_auth_error',
-      tenantId: resolvedPage.tenantId,
-      pageId,
-      error: err instanceof Error ? err.message.slice(0, 120) : 'unknown',
-    });
-    return null;
-  });
 
   if (!adminCtx) {
     logEvent({
@@ -398,7 +401,7 @@ async function handleSingleMessagingEvent(
 
   const profile =
     existingHistory.length === 0
-      ? await fetchMessengerCustomerProfile(resolvedPage.tenantId, pageId, customerPsid)
+      ? await fetchMessengerCustomerProfile(resolvedPage.tenantId, pageId, customerPsid, adminCtx)
       : { name: '', profilePic: '' };
 
   const conv = await getOrCreateServerConversation(adminCtx, {
@@ -465,9 +468,13 @@ async function handleSingleMessagingEvent(
     ]
   );
 
-  // AI Control Gate
+  // AI Control Gate: Check global tenant AI, per-page AI, conversation AI, and human takeover
   if (!tenantContext.personality.aiEnabled) {
     logEvent({ outcome: 'ai_paused_global', tenantId: resolvedPage.tenantId, pageId });
+    return;
+  }
+  if (!resolvedPage.aiAgentEnabled) {
+    logEvent({ outcome: 'ai_paused_page', tenantId: resolvedPage.tenantId, pageId });
     return;
   }
   if (takeover.takeoverActive) {
@@ -483,6 +490,10 @@ async function handleSingleMessagingEvent(
     logEvent({ outcome: 'ai_paused_conversation', tenantId: resolvedPage.tenantId, pageId });
     return;
   }
+
+  // Load per-page settings and apply them to tenantContext
+  const pageSettings = await getPageAISettingsWithFirestore(resolvedPage.tenantId, pageId, adminCtx).catch(() => null);
+  const effectiveTenantContext = applyPageSettingsToTenantContext(tenantContext, pageSettings);
 
   // Phase 8 Global SaaS & Page Admin Kill-Switch Gate
   const [sysSettings, pageAdminDisabled] = await Promise.all([
@@ -553,10 +564,22 @@ async function handleSingleMessagingEvent(
     return;
   }
 
-  // Generate AI response via unified provider abstraction (Groq / OpenAI / Gemini)
+  // Hydrate server-side API keys (GROQ_API_KEY, etc.) from Firestore vault on cold starts
+  await hydratePlatformSecretsFromFirestore(adminCtx).catch(() => false);
+
+  // Apply configurable per-page / AI agent auto-reply delay (capped at 8s for serverless responsiveness)
+  const autoReplyDelay = effectiveTenantContext.personality.autoReplyDelaySec;
+  if (autoReplyDelay > 0) {
+    const delayMs = Math.min(8000, Math.max(0, Math.round(autoReplyDelay * 1000)));
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  // Generate AI response using the configured active AI provider (Groq openai/gpt-oss-120b)
   const aiResult = await generateMessengerAIReplyViaProvider({
     firestoreCtx: adminCtx,
-    tenantContext,
+    tenantContext: effectiveTenantContext,
     pageId,
     conversationId: conv.conversationId,
     history: existingHistory,
@@ -580,13 +603,14 @@ async function handleSingleMessagingEvent(
     return;
   }
 
-  // Send AI response via separate Meta Messenger service
+  // Send AI response via Meta Graph API (decrypting Page Access Token from Firestore)
   const sendResult = await sendMessengerTextMessage({
     tenantId: resolvedPage.tenantId,
     pageId,
     recipientPsid: customerPsid,
     text: aiResult.replyText,
     source: 'ai',
+    firestoreCtx: adminCtx,
   });
 
   const replyIso = new Date().toISOString();

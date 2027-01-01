@@ -226,10 +226,41 @@ interface InteractionFunctionCallStep {
   arguments?: Record<string, unknown>;
 }
 
+interface NonStreamingInteractionUsage {
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  total_tokens?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+}
+
 interface NonStreamingInteraction {
   id?: string;
   output_text?: string;
   steps?: Array<{ type: string; [key: string]: unknown }>;
+  usage?: NonStreamingInteractionUsage;
+}
+
+function extractGeminiUsage(
+  ...turns: Array<NonStreamingInteraction | undefined>
+): { inputTokens: number; outputTokens: number; totalTokens: number } {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  for (const t of turns) {
+    const u = t?.usage;
+    if (!u) continue;
+    const inp = Number(u.total_input_tokens ?? u.input_tokens ?? 0);
+    const out = Number(u.total_output_tokens ?? u.output_tokens ?? 0);
+    const tot = Number(u.total_tokens ?? inp + out);
+    if (Number.isFinite(inp) && inp > 0) inputTokens += Math.round(inp);
+    if (Number.isFinite(out) && out > 0) outputTokens += Math.round(out);
+    if (Number.isFinite(tot) && tot > 0) totalTokens += Math.round(tot);
+  }
+  if (totalTokens === 0 && (inputTokens > 0 || outputTokens > 0)) {
+    totalTokens = inputTokens + outputTokens;
+  }
+  return { inputTokens, outputTokens, totalTokens };
 }
 
 async function callInteractionWithRetry(
@@ -261,6 +292,8 @@ export interface GenerateMessengerReplyResult {
   orderResult: ExecuteCreateOrderResult | null;
   errorCode: string;
   model: string;
+  requestId: string;
+  usage: { inputTokens: number; outputTokens: number; totalTokens: number };
   latencyMs: number;
 }
 
@@ -271,9 +304,10 @@ export async function generateMessengerAIReply(params: {
   conversationId: string;
   history: ServerConversationMessage[];
   latestCustomerText: string;
+  model?: string;
 }): Promise<GenerateMessengerReplyResult> {
   const startMs = Date.now();
-  const model = getConfiguredGeminiModel();
+  const model = (params.model || '').trim() || getConfiguredGeminiModel();
   const ai = getGeminiClient();
 
   if (!ai) {
@@ -283,6 +317,8 @@ export async function generateMessengerAIReply(params: {
       orderResult: null,
       errorCode: 'GEMINI_KEY_MISSING',
       model,
+      requestId: '',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
       latencyMs: Date.now() - startMs,
     };
   }
@@ -316,6 +352,8 @@ export async function generateMessengerAIReply(params: {
         orderResult: null,
         errorCode: reply ? '' : 'EMPTY_AI_RESPONSE',
         model,
+        requestId: String(turn1.id || ''),
+        usage: extractGeminiUsage(turn1),
         latencyMs: Date.now() - startMs,
       };
     }
@@ -375,6 +413,8 @@ export async function generateMessengerAIReply(params: {
       orderResult: capturedOrderResult,
       errorCode: finalReply ? '' : 'EMPTY_AI_RESPONSE',
       model,
+      requestId: String(turn2.id || turn1.id || ''),
+      usage: extractGeminiUsage(turn1, turn2),
       latencyMs: Date.now() - startMs,
     };
   } catch (err) {
@@ -390,6 +430,8 @@ export async function generateMessengerAIReply(params: {
       orderResult: null,
       errorCode,
       model,
+      requestId: '',
+      usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
       latencyMs: Date.now() - startMs,
     };
   }

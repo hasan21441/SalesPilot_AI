@@ -7,6 +7,7 @@ import type {
   FacebookConnectionStatus,
   MetaAvailablePagesResponse,
   MetaConfigStatus,
+  PageAISettings,
 } from '../types/meta';
 
 
@@ -218,6 +219,7 @@ export async function listConnectedFacebookPagesFromFirestore(
     const list: ConnectedFacebookPage[] = [];
     snap.forEach((docSnap) => {
       const d = docSnap.data();
+      const connectionStatus = normalizeStatus(d.connectionStatus);
       list.push({
         pageId: String(d.pageId || docSnap.id),
         pageName: String(d.pageName || 'Facebook Page'),
@@ -225,7 +227,7 @@ export async function listConnectedFacebookPagesFromFirestore(
         pageCategory: String(d.pageCategory || 'Facebook Page'),
         tenantId: String(d.tenantId || safeTenantId),
         connectedBy: String(d.connectedBy || ''),
-        connectionStatus: normalizeStatus(d.connectionStatus),
+        connectionStatus,
         grantedPermissions: Array.isArray(d.grantedPermissions)
           ? d.grantedPermissions.map(String)
           : [],
@@ -233,7 +235,10 @@ export async function listConnectedFacebookPagesFromFirestore(
         tokenSecretReference: String(d.tokenSecretReference || ''),
         tokenExpiresAt: String(d.tokenExpiresAt || 'unknown'),
         lastTokenValidationAt: String(d.lastTokenValidationAt || ''),
-        aiAgentEnabled: false, // Phase 4 strictly keeps AI disabled until Phase 5
+        aiAgentEnabled:
+          connectionStatus === 'Connected'
+            ? d.aiAgentEnabled !== false
+            : Boolean(d.aiAgentEnabled),
         connectedAt: toIsoString(d.connectedAt),
         updatedAt: toIsoString(d.updatedAt),
       });
@@ -242,4 +247,75 @@ export async function listConnectedFacebookPagesFromFirestore(
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export async function toggleMetaPageAI(
+  user: User,
+  pageId: string,
+  aiEnabled: boolean
+): Promise<{ ok: boolean; pageId: string; aiAgentEnabled: boolean; message: string }> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/pages/${encodeURIComponent(pageId)}/ai-toggle`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ aiEnabled }),
+    },
+    { user }
+  );
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    pageId?: string;
+    aiAgentEnabled?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!resp.ok) {
+    throw new Error(data.error || 'পেজ AI স্ট্যাটাস পরিবর্তন করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    pageId: data.pageId || pageId,
+    aiAgentEnabled: Boolean(data.aiAgentEnabled),
+    message: data.message || '',
+  };
+}
+
+export async function fetchMetaPageSettings(user: User, pageId: string): Promise<PageAISettings> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/pages/${encodeURIComponent(pageId)}/settings`,
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as { ok?: boolean; settings?: PageAISettings; error?: string };
+  if (!resp.ok || !data.settings) {
+    throw new Error(data.error || 'পেজ AI সেটিংস লোড করা যায়নি।');
+  }
+  return data.settings;
+}
+
+export async function saveMetaPageSettings(
+  user: User,
+  pageId: string,
+  settings: Partial<Omit<PageAISettings, 'pageId' | 'updatedAt'>>
+): Promise<PageAISettings> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/pages/${encodeURIComponent(pageId)}/settings`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify(settings),
+    },
+    { user }
+  );
+  const data = (await resp.json()) as { ok?: boolean; settings?: PageAISettings; error?: string };
+  if (!resp.ok || !data.settings) {
+    throw new Error(data.error || 'পেজ AI সেটিংস সংরক্ষণ করা যায়নি।');
+  }
+  return data.settings;
 }

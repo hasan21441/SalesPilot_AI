@@ -15,8 +15,8 @@ import {
   type MetaGraphErrorShape,
 } from './metaOAuth.ts';
 import {
-  getDecryptedPageTokenForTenant,
-  resolvePageForWebhook,
+  getDecryptedPageTokenWithFirestore,
+  resolvePageForWebhookWithFirestore,
 } from './metaTokenVault.ts';
 
 /**
@@ -310,7 +310,7 @@ export async function sendPublicCommentReply(
 
   let token: string | null = null;
   try {
-    token = getDecryptedPageTokenForTenant(tenantId, pageId);
+    token = await getDecryptedPageTokenWithFirestore(tenantId, pageId);
   } catch {
     return {
       ok: false,
@@ -398,7 +398,7 @@ export async function sendPrivateCommentReply(
 
   let token: string | null = null;
   try {
-    token = getDecryptedPageTokenForTenant(tenantId, cleanPageId);
+    token = await getDecryptedPageTokenWithFirestore(tenantId, cleanPageId);
   } catch {
     return {
       ok: false,
@@ -486,7 +486,7 @@ export async function fetchFacebookPagePosts(
 
   let token: string | null = null;
   try {
-    token = getDecryptedPageTokenForTenant(tenantId, cleanPageId);
+    token = await getDecryptedPageTokenWithFirestore(tenantId, cleanPageId);
   } catch {
     return {
       ok: false,
@@ -617,8 +617,17 @@ export async function processFeedCommentEvent(event: ExtractedCommentEvent): Pro
     return;
   }
 
-  // Resolve owning tenant strictly via server-side Page vault directory
-  const resolvedPage = resolvePageForWebhook(pageId);
+  const adminCtx = await getAdminContext().catch((err) => {
+    logCommentEvent({
+      outcome: 'admin_firestore_auth_error',
+      pageId,
+      error: err instanceof Error ? err.message.slice(0, 120) : 'unknown',
+    });
+    return null;
+  });
+
+  // Resolve owning tenant strictly via Firestore-backed Page vault directory
+  const resolvedPage = await resolvePageForWebhookWithFirestore(pageId, adminCtx);
   if (!resolvedPage) {
     logCommentEvent({ outcome: 'unregistered_page', pageId, commentId });
     return;
@@ -633,16 +642,6 @@ export async function processFeedCommentEvent(event: ExtractedCommentEvent): Pro
     });
     return;
   }
-
-  const adminCtx = await getAdminContext().catch((err) => {
-    logCommentEvent({
-      outcome: 'admin_firestore_auth_error',
-      tenantId: resolvedPage.tenantId,
-      pageId,
-      error: err instanceof Error ? err.message.slice(0, 120) : 'unknown',
-    });
-    return null;
-  });
 
   if (!adminCtx) {
     logCommentEvent({

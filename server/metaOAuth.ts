@@ -1,12 +1,26 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   constantTimeEqualHex,
+  decryptSecret,
+  encryptSecret,
   hmacSha256Hex,
   isEncryptionKeyConfigured,
   sha256Hex,
+  type EncryptedSecretPayload,
 } from './metaCrypto.ts';
 import { getPlatformCredential } from './platformSecretsVault.ts';
-import { getEncryptionKeyEnv, getRuntimeAppUrl } from './envConfig.ts';
+import { getEncryptionKeyEnv, getRuntimeAppUrl, safeWriteFileAtomic } from './envConfig.ts';
+import {
+  fsDeleteDoc,
+  fsGetDoc,
+  fsPatchDoc,
+  fsTimestamp,
+  getAdminContext,
+  sanitizeDocId,
+  type ServerFirestoreContext,
+} from './firestoreAdmin.ts';
 
 export const META_STATE_COOKIE_NAME = 'meta_oauth_state_nonce';
 export const META_CALLBACK_PATH = '/api/meta/oauth/callback';
@@ -289,6 +303,220 @@ export function getPendingSelection(tenantId: string, uid: string): PendingSelec
 
 export function clearPendingSelection(tenantId: string, uid: string): void {
   pendingSelections.delete(`${tenantId}:${uid}`);
+}
+
+/**
+ * Persistent, multi-instance safe pending selection storage.
+ * Encrypts sensitive Page Access Tokens with AES-256-GCM before saving to Firestore
+ * (`metaPendingOAuth/{tenantId}_{uid}`) and local `.data/pending-meta-oauth.json` fallback.
+ * Strictly server-only — zero tokens exposed to clients.
+ */
+function getPendingSelectionDiskPath(): string {
+  return path.resolve(process.cwd(), '.data', 'pending-meta-oauth.json');
+}
+
+interface StoredPendingDiskFile {
+  [key: string]: {
+    bundle: Omit<PendingSelectionBundle, 'pages'> & {
+      pages: Array<Omit<PendingMetaPageCandidate, 'accessToken'> & { encryptedToken: EncryptedSecretPayload }>;
+    };
+  };
+}
+
+function readPendingDisk(): StoredPendingDiskFile {
+  try {
+    const p = getPendingSelectionDiskPath();
+    if (fs.existsSync(p)) {
+      return JSON.parse(fs.readFileSync(p, 'utf8')) as StoredPendingDiskFile;
+    }
+  } catch {
+    // Disk read fallback
+  }
+  return {};
+}
+
+function writePendingDisk(data: StoredPendingDiskFile): void {
+  try {
+    safeWriteFileAtomic(getPendingSelectionDiskPath(), JSON.stringify(data, null, 2));
+  } catch {
+    // Non-fatal disk write
+  }
+}
+
+export async function savePendingSelectionWithPersistence(
+  bundle: Omit<PendingSelectionBundle, 'createdAt' | 'expiresAt'>,
+  ctx?: ServerFirestoreContext | null
+): Promise<void> {
+  savePendingSelection(bundle);
+
+  const now = Date.now();
+  const expiresAt = now + SELECTION_TTL_MS;
+  const safeDocId = `${sanitizeDocId(bundle.tenantId)}_${sanitizeDocId(bundle.uid)}`;
+  const diskKey = `${bundle.tenantId}:${bundle.uid}`;
+
+  try {
+    const encryptedPages = bundle.pages.map((p) => ({
+      pageId: p.pageId,
+      pageName: p.pageName,
+      pagePicture: p.pagePicture,
+      pageCategory: p.pageCategory,
+      pageTasks: p.pageTasks,
+      encryptedToken: encryptSecret(p.accessToken),
+      grantedPermissions: p.grantedPermissions,
+      declinedPermissions: p.declinedPermissions,
+    }));
+
+    const encryptedBundle = {
+      uid: bundle.uid,
+      tenantId: bundle.tenantId,
+      grantedPermissions: bundle.grantedPermissions,
+      declinedPermissions: bundle.declinedPermissions,
+      missingPermissions: bundle.missingPermissions,
+      pages: encryptedPages,
+      createdAt: now,
+      expiresAt,
+    };
+
+    // Save to local disk cache
+    const disk = readPendingDisk();
+    disk[diskKey] = { bundle: encryptedBundle };
+    writePendingDisk(disk);
+
+    // Save to Firestore server-only collection for serverless cross-instance retrieval
+    const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+    if (adminCtx) {
+      await fsPatchDoc(adminCtx, `metaPendingOAuth/${safeDocId}`, {
+        uid: bundle.uid,
+        tenantId: bundle.tenantId,
+        grantedPermissions: bundle.grantedPermissions,
+        declinedPermissions: bundle.declinedPermissions,
+        missingPermissions: bundle.missingPermissions,
+        pages: encryptedPages,
+        createdAt: fsTimestamp(new Date(now).toISOString()),
+        expiresAtMs: expiresAt,
+      });
+    }
+  } catch (err) {
+    console.error('Failed to persist pending Meta OAuth selection bundle:', err);
+  }
+}
+
+export async function getPendingSelectionWithPersistence(
+  tenantId: string,
+  uid: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<PendingSelectionBundle | null> {
+  const local = getPendingSelection(tenantId, uid);
+  if (local) return local;
+
+  const now = Date.now();
+  const safeDocId = `${sanitizeDocId(tenantId)}_${sanitizeDocId(uid)}`;
+  const diskKey = `${tenantId}:${uid}`;
+
+  // 1. Check local disk fallback
+  try {
+    const disk = readPendingDisk();
+    const entry = disk[diskKey];
+    if (entry && entry.bundle.expiresAt > now) {
+      const b = entry.bundle;
+      const decryptedPages: PendingMetaPageCandidate[] = b.pages.map((p) => ({
+        pageId: p.pageId,
+        pageName: p.pageName,
+        pagePicture: p.pagePicture,
+        pageCategory: p.pageCategory,
+        pageTasks: p.pageTasks,
+        accessToken: decryptSecret(p.encryptedToken),
+        grantedPermissions: p.grantedPermissions,
+        declinedPermissions: p.declinedPermissions,
+      }));
+      const bundle: PendingSelectionBundle = {
+        uid: b.uid,
+        tenantId: b.tenantId,
+        grantedPermissions: b.grantedPermissions,
+        declinedPermissions: b.declinedPermissions,
+        missingPermissions: b.missingPermissions,
+        pages: decryptedPages,
+        createdAt: b.createdAt,
+        expiresAt: b.expiresAt,
+      };
+      savePendingSelection(bundle);
+      return bundle;
+    }
+  } catch {
+    // Fall through to Firestore
+  }
+
+  // 2. Check Firestore server-only collection (crucial for multi-instance Vercel Lambdas)
+  try {
+    const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+    if (adminCtx) {
+      const doc = await fsGetDoc(adminCtx, `metaPendingOAuth/${safeDocId}`);
+      if (doc && typeof doc.expiresAtMs === 'number' && doc.expiresAtMs > now) {
+        const rawPages = Array.isArray(doc.pages) ? (doc.pages as Array<Record<string, unknown>>) : [];
+        const decryptedPages: PendingMetaPageCandidate[] = rawPages.map((p) => {
+          const encPayload = p.encryptedToken as EncryptedSecretPayload;
+          return {
+            pageId: String(p.pageId || ''),
+            pageName: String(p.pageName || ''),
+            pagePicture: String(p.pagePicture || ''),
+            pageCategory: String(p.pageCategory || ''),
+            pageTasks: Array.isArray(p.pageTasks) ? p.pageTasks.map(String) : [],
+            accessToken: encPayload ? decryptSecret(encPayload) : '',
+            grantedPermissions: Array.isArray(p.grantedPermissions) ? p.grantedPermissions.map(String) : [],
+            declinedPermissions: Array.isArray(p.declinedPermissions) ? p.declinedPermissions.map(String) : [],
+          };
+        });
+
+        const bundle: PendingSelectionBundle = {
+          uid: String(doc.uid || uid),
+          tenantId: String(doc.tenantId || tenantId),
+          grantedPermissions: Array.isArray(doc.grantedPermissions) ? doc.grantedPermissions.map(String) : [],
+          declinedPermissions: Array.isArray(doc.declinedPermissions) ? doc.declinedPermissions.map(String) : [],
+          missingPermissions: Array.isArray(doc.missingPermissions) ? doc.missingPermissions.map(String) : [],
+          pages: decryptedPages,
+          createdAt: typeof doc.createdAt === 'number' ? doc.createdAt : now,
+          expiresAt: doc.expiresAtMs,
+        };
+
+        savePendingSelection(bundle);
+        return bundle;
+      }
+    }
+  } catch (err) {
+    console.error('Failed to retrieve persisted pending Meta OAuth selection bundle:', err);
+  }
+
+  return null;
+}
+
+export async function clearPendingSelectionWithPersistence(
+  tenantId: string,
+  uid: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<void> {
+  clearPendingSelection(tenantId, uid);
+
+  const safeDocId = `${sanitizeDocId(tenantId)}_${sanitizeDocId(uid)}`;
+  const diskKey = `${tenantId}:${uid}`;
+
+  try {
+    const disk = readPendingDisk();
+    if (disk[diskKey]) {
+      delete disk[diskKey];
+      writePendingDisk(disk);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+    if (adminCtx) {
+      await fsDeleteDoc(adminCtx, `metaPendingOAuth/${safeDocId}`).catch(() => {});
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 export function renderMetaCallbackHtml(success: boolean, errorMessage?: string): string {
@@ -662,6 +890,33 @@ export async function inspectMetaPageToken(
       grantedPermissions: knownGrantedPermissions,
       message: 'নেটওয়ার্ক সমস্যার কারণে টোকেন যাচাই করা যায়নি।',
     };
+  }
+}
+
+export async function subscribePageToAppWebhook(
+  pageId: string,
+  pageAccessToken: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const resp = await fetch(
+      `${graphBaseUrl()}/${encodeURIComponent(pageId)}/subscribed_apps?subscribed_fields=${encodeURIComponent(
+        'messages,messaging_postbacks,message_echoes,feed'
+      )}&access_token=${encodeURIComponent(pageAccessToken)}`,
+      { method: 'POST' }
+    );
+    const json = (await resp.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: MetaGraphErrorShape;
+    };
+    if (!resp.ok || !json.success) {
+      return {
+        ok: false,
+        error: json.error?.message || `HTTP_${resp.status}`,
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'NETWORK_ERROR' };
   }
 }
 

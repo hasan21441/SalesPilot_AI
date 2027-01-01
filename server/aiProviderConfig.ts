@@ -83,14 +83,11 @@ export function resolveEnvGeminiModel(): string {
 function resolveDefaultActiveProvider(): AIProviderId {
   const fromEnv = getConfiguredAIProviderEnv();
   if (fromEnv) return fromEnv;
-  if (isPlatformCredentialConfigured('GROQ_API_KEY') && !isPlatformCredentialConfigured('OPENAI_API_KEY')) {
+  if (isPlatformCredentialConfigured('GROQ_API_KEY')) {
     return 'groq';
   }
   if (isPlatformCredentialConfigured('OPENAI_API_KEY')) {
     return 'openai';
-  }
-  if (isPlatformCredentialConfigured('GROQ_API_KEY')) {
-    return 'groq';
   }
   if (isPlatformCredentialConfigured('GEMINI_API_KEY')) {
     return 'gemini';

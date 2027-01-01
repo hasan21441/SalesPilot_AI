@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getMetaGraphApiVersion } from './metaOAuth.ts';
+import { getAdminContext, type ServerFirestoreContext } from './firestoreAdmin.ts';
 import {
-  getDecryptedPageTokenForTenant,
-  updatePageValidationRecord,
+  getDecryptedPageTokenWithFirestore,
+  updatePageValidationRecordWithFirestore,
 } from './metaTokenVault.ts';
 
 function getGraphApiBaseUrl(): string {
@@ -130,6 +131,7 @@ export interface SendMessengerReplyInput {
   recipientPsid: string;
   text: string;
   source: 'ai' | 'human_dashboard';
+  firestoreCtx?: ServerFirestoreContext | null;
 }
 
 export interface SendMessengerReplyResult {
@@ -181,9 +183,14 @@ export async function sendMessengerTextMessage(
     };
   }
 
+  const adminCtx = input.firestoreCtx ?? (await getAdminContext().catch(() => null));
   let pageAccessToken: string | null = null;
   try {
-    pageAccessToken = getDecryptedPageTokenForTenant(input.tenantId, input.pageId);
+    pageAccessToken = await getDecryptedPageTokenWithFirestore(
+      input.tenantId,
+      input.pageId,
+      adminCtx
+    );
   } catch {
     return {
       ok: false,
@@ -245,10 +252,15 @@ export async function sendMessengerTextMessage(
       lastMessage = mapMetaSendErrorMessage(metaCode, metaSubcode);
 
       if (metaCode === 190) {
-        updatePageValidationRecord(input.tenantId, input.pageId, {
-          connectionStatus: metaSubcode === 463 ? 'Token Expired' : 'Reauthorization Required',
-          lastTokenValidationAt: new Date().toISOString(),
-        });
+        await updatePageValidationRecordWithFirestore(
+          input.tenantId,
+          input.pageId,
+          {
+            connectionStatus: metaSubcode === 463 ? 'Token Expired' : 'Reauthorization Required',
+            lastTokenValidationAt: new Date().toISOString(),
+          },
+          adminCtx
+        ).catch(() => {});
         return {
           ok: false,
           messageId: '',
@@ -290,10 +302,11 @@ export async function sendMessengerTextMessage(
 export async function fetchMessengerCustomerProfile(
   tenantId: string,
   pageId: string,
-  psid: string
+  psid: string,
+  ctx?: ServerFirestoreContext | null
 ): Promise<{ name: string; profilePic: string }> {
   try {
-    const token = getDecryptedPageTokenForTenant(tenantId, pageId);
+    const token = await getDecryptedPageTokenWithFirestore(tenantId, pageId, ctx);
     if (!token) return { name: '', profilePic: '' };
     const url = `${getGraphApiBaseUrl()}/${encodeURIComponent(psid)}?fields=name,first_name,last_name,profile_pic`;
     const resp = await fetch(url, {

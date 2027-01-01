@@ -135,10 +135,11 @@ export async function generateMessengerAIReplyViaProvider(params: {
   conversationId: string;
   history: ServerConversationMessage[];
   latestCustomerText: string;
+  preferredProvider?: AIProviderId;
 }): Promise<ProviderMessengerReplyResult> {
+  await hydratePlatformSecretsFromFirestore(params.firestoreCtx).catch(() => false);
   const settings = await getAIProviderSettings(params.firestoreCtx);
-  const primary = settings.activeProvider;
-  const zeroUsage: AITokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  const primary = params.preferredProvider ?? settings.activeProvider;
 
   const runProvider = async (provider: AIProviderId) => {
     if (provider === 'openai') {
@@ -153,12 +154,13 @@ export async function generateMessengerAIReplyViaProvider(params: {
         settings,
       });
     }
-    const gRes = await generateGeminiMessengerReply(params);
+    const gRes = await generateGeminiMessengerReply({
+      ...params,
+      model: settings.geminiModel,
+    });
     return {
       ...gRes,
       provider: 'gemini' as const,
-      requestId: '',
-      usage: zeroUsage,
     };
   };
 
