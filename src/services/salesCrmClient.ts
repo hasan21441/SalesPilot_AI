@@ -291,6 +291,7 @@ export interface ChannelIntegrationReadiness {
   webhookPath: string;
   requiredPermissions: string[];
   missingEnvVars: string[];
+  blockers?: string[];
   appReviewRequirements: string[];
   checks?: ChannelMandatoryChecks;
   lastCheckedAt?: string;

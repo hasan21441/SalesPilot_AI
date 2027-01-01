@@ -5,7 +5,7 @@ import {
 } from './firebaseAuth.ts';
 import {
   buildCallerContext,
-  fsListCollection,
+  fsListCollectionByOwner,
   getAdminContext,
   sanitizeDocId,
   type ServerFirestoreContext,
@@ -73,7 +73,12 @@ function checkTenantRate(key: string, maxRequests: number, windowMs: number): bo
 async function authenticateTenant(
   req: Request,
   res: Response
-): Promise<{ tenantId: string; uid: string; ctx: ServerFirestoreContext } | null> {
+): Promise<{
+  tenantId: string;
+  uid: string;
+  ctx: ServerFirestoreContext;
+  adminCtx: ServerFirestoreContext | null;
+} | null> {
   const authUser = await verifyFirebaseBearerToken(req);
   if (!authUser.ok) {
     res.status(authUser.status).json({ ok: false, error: authUser.error });
@@ -86,7 +91,7 @@ async function authenticateTenant(
   }
   const adminCtx = await getAdminContext().catch(() => null);
   const ctx = adminCtx || buildCallerContext(authUser.rawToken);
-  return { tenantId: tenantResult.tenantId, uid: authUser.uid, ctx };
+  return { tenantId: tenantResult.tenantId, uid: authUser.uid, ctx, adminCtx };
 }
 
 function safeStr(val: unknown, maxLen: number): string {
@@ -396,11 +401,16 @@ export function registerSalesCrmRoutes(app: Express): void {
       const vaultFbPages = listSafePagesForTenant(auth.tenantId).filter(
         (p) => p.connectionStatus !== 'Disconnected'
       );
-      const fsPages = await fsListCollection(
+      let fsPagesReadError = '';
+      const fsPages = await fsListCollectionByOwner(
         auth.ctx,
         `tenants/${auth.tenantId}/facebookPages`,
+        auth.tenantId,
         25
-      ).catch(() => []);
+      ).catch((err: unknown) => {
+        fsPagesReadError = err instanceof Error ? err.message : 'FIRESTORE_READ_FAILED';
+        return [];
+      });
 
       const fbById = new Map<
         string,
@@ -421,7 +431,7 @@ export function registerSalesCrmRoutes(app: Express): void {
             grantedPermissions: Array.isArray(p.grantedPermissions)
               ? p.grantedPermissions.map(String)
               : [],
-            aiAgentEnabled: st === 'Connected' ? p.aiAgentEnabled !== false : Boolean(p.aiAgentEnabled),
+            aiAgentEnabled: st === 'Connected' ? Boolean(p.aiAgentEnabled) : false,
           });
         }
       }
@@ -430,7 +440,7 @@ export function registerSalesCrmRoutes(app: Express): void {
           pageId: vp.pageId,
           connectionStatus: vp.connectionStatus,
           grantedPermissions: vp.grantedPermissions,
-          aiAgentEnabled: vp.aiAgentEnabled,
+          aiAgentEnabled: vp.connectionStatus === 'Connected' ? Boolean(vp.aiAgentEnabled) : false,
         });
       }
 
@@ -443,22 +453,71 @@ export function registerSalesCrmRoutes(app: Express): void {
       );
 
       let fbWebhookSubscribed = false;
+      let fbTokenReadMissing = false;
+      let fbWebhookCheckError = '';
       for (const page of fbValidPages.slice(0, 5)) {
         const token = await getDecryptedPageTokenWithFirestore(
           auth.tenantId,
           page.pageId,
-          auth.ctx
-        ).catch(() => null);
-        if (!token) continue;
+          auth.adminCtx
+        ).catch((err: unknown) => {
+          fbWebhookCheckError = err instanceof Error ? err.message : 'TOKEN_DECRYPT_FAILED';
+          return null;
+        });
+        if (!token) {
+          fbTokenReadMissing = true;
+          continue;
+        }
         const sub = await inspectPageWebhookSubscription(page.pageId, token).catch(() => null);
         if (sub?.ok && sub.subscribed) {
           fbWebhookSubscribed = true;
           break;
         }
+        if (sub && !sub.ok && sub.error) {
+          fbWebhookCheckError = sub.error;
+        }
       }
 
       const fbSalesAgentActive =
         globalSalesAgentReady && fbValidPages.some((p) => p.aiAgentEnabled);
+
+      const fbBlockers: string[] = [];
+      if (!verifyConfigured) fbBlockers.push('META_VERIFY_TOKEN সেট করা নেই।');
+      if (!appSecretConfigured) fbBlockers.push('META_APP_SECRET সেট করা নেই।');
+      if (fsPagesReadError && !fbOauthAuthorized) {
+        fbBlockers.push('সার্ভার থেকে সংযুক্ত Facebook Page তালিকা পড়া যায়নি (Firebase Admin credentials যাচাই করুন)।');
+      } else if (!fbOauthAuthorized) {
+        fbBlockers.push('উপরের “Facebook Page সংযোগ করুন” বাটনে ক্লিক করে অন্তত একটি Facebook Page যুক্ত করুন।');
+      } else if (!fbTokenValid) {
+        fbBlockers.push('সংযুক্ত পেজটির টোকেনের মেয়াদ শেষ বা পুনঃঅনুমোদন প্রয়োজন — পেজ কার্ডে “রি-অথ” করুন।');
+      }
+      if (fbValidPages.length > 0 && !fbMessagingPerm) {
+        fbBlockers.push('pages_messaging পারমিশন অনুপস্থিত — পুনরায় Connect করে সকল পারমিশন অনুমোদন করুন।');
+      }
+      if (fbValidPages.length > 0 && !fbWebhookSubscribed) {
+        if (!auth.adminCtx && fbTokenReadMissing) {
+          fbBlockers.push(
+            'Vercel/সার্ভারে FIREBASE_ADMIN_PROJECT_ID, FIREBASE_ADMIN_CLIENT_EMAIL ও FIREBASE_ADMIN_PRIVATE_KEY সেট না থাকায় এনক্রিপ্টেড পেজ টোকেন পড়ে Webhook সাবস্ক্রিপশন যাচাই করা যাচ্ছে না।'
+          );
+        } else if (fbTokenReadMissing) {
+          fbBlockers.push(
+            'সার্ভার ভল্টে এই পেজের এনক্রিপ্টেড টোকেন পাওয়া যায়নি (TOKEN_ENCRYPTION_KEY নিশ্চিত করে পেজটি পুনরায় সংযোগ করুন)।'
+          );
+        } else if (fbWebhookCheckError) {
+          fbBlockers.push(`Webhook সাবস্ক্রিপশন যাচাই ব্যর্থ: ${fbWebhookCheckError}`);
+        } else {
+          fbBlockers.push('পেজ কার্ড থেকে “Webhook চালু করুন” বাটনে ক্লিক করে messages ফিল্ড সাবস্ক্রাইব করুন।');
+        }
+      }
+      if (fbValidPages.length > 0 && !fbSalesAgentActive) {
+        if (!groqReady) {
+          fbBlockers.push('GROQ_API_KEY সেট করা নেই বা নিষ্ক্রিয়।');
+        } else if (sysSettings && (!sysSettings.globalAIEnabled || !sysSettings.salesAgentEnabled || sysSettings.maintenanceMode)) {
+          fbBlockers.push('সিস্টেম সেটিংসে Global AI / Sales Agent বন্ধ আছে অথবা মেইনটেন্যান্স মোড চালু আছে।');
+        } else if (!fbValidPages.some((p) => p.aiAgentEnabled)) {
+          fbBlockers.push('পেজ কার্ড থেকে “AI Sales Agent (অটো-রিপ্লাই)” টগলটি চালু করুন।');
+        }
+      }
 
       const messenger = buildFacebookMessengerReadiness({
         missingEnvVars: [
@@ -473,11 +532,12 @@ export function registerSalesCrmRoutes(app: Express): void {
         messagingPermissionAvailable: fbMessagingPerm,
         salesAgentActive: fbSalesAgentActive,
         connectedAccountsCount: fbValidPages.length,
+        blockers: fbBlockers,
       });
 
       // ---- 2. Instagram Business Messaging Real Checks ----
       const igAccounts = (
-        await listSafeInstagramAccountsForTenantWithFirestore(auth.tenantId, auth.ctx).catch(() => [])
+        await listSafeInstagramAccountsForTenantWithFirestore(auth.tenantId, auth.adminCtx).catch(() => [])
       ).filter((a) => a.connectionStatus !== 'Disconnected');
 
       const igOauthAuthorized = igAccounts.length > 0;
@@ -490,6 +550,7 @@ export function registerSalesCrmRoutes(app: Express): void {
       );
 
       let igWebhookSubscribed = false;
+      let igTokenMissing = false;
       for (const acct of igValidAccounts.slice(0, 5)) {
         if (acct.webhookSubscribed) {
           igWebhookSubscribed = true;
@@ -498,9 +559,13 @@ export function registerSalesCrmRoutes(app: Express): void {
         const token = await getDecryptedInstagramTokenWithFirestore(
           auth.tenantId,
           acct.igUserId,
-          auth.ctx
+          auth.adminCtx
         ).catch(() => null);
-        if (token && acct.linkedPageId) {
+        if (!token) {
+          igTokenMissing = true;
+          continue;
+        }
+        if (acct.linkedPageId) {
           const sub = await inspectPageWebhookSubscription(acct.linkedPageId, token).catch(
             () => null
           );
@@ -514,6 +579,32 @@ export function registerSalesCrmRoutes(app: Express): void {
       const igSalesAgentActive =
         globalSalesAgentReady && igValidAccounts.some((a) => a.aiAgentEnabled);
 
+      const igBlockers: string[] = [];
+      if (!igOauthAuthorized) {
+        if (!auth.adminCtx) {
+          igBlockers.push(
+            'Vercel/সার্ভারে Firebase Admin credentials না থাকায় সার্ভার ডিরেক্টরি থেকে Instagram অ্যাকাউন্ট পড়া যায় না — অথবা এখনো কোনো Instagram Business অ্যাকাউন্ট সংযুক্ত হয়নি।'
+          );
+        } else {
+          igBlockers.push('উপরের “Instagram সংযোগ করুন” বাটনে ক্লিক করে Facebook Page-এর সাথে যুক্ত Instagram Business অ্যাকাউন্ট যুক্ত করুন।');
+        }
+      } else if (!igTokenValid) {
+        igBlockers.push('সংযুক্ত Instagram অ্যাকাউন্টের টোকেন পুনঃঅনুমোদন প্রয়োজন।');
+      }
+      if (igValidAccounts.length > 0 && !igMessagingPerm) {
+        igBlockers.push('instagram_basic ও instagram_manage_messages পারমিশন অনুমোদন করুন।');
+      }
+      if (igValidAccounts.length > 0 && !igWebhookSubscribed) {
+        igBlockers.push(
+          igTokenMissing && !auth.adminCtx
+            ? 'Firebase Admin credentials না থাকায় Instagram Webhook সাবস্ক্রিপশন যাচাই করা যাচ্ছে না।'
+            : 'Instagram কার্ড থেকে “Webhook চালু করুন” বাটনে ক্লিক করুন।'
+        );
+      }
+      if (igValidAccounts.length > 0 && !igSalesAgentActive && !groqReady) {
+        igBlockers.push('GROQ_API_KEY সেট করা নেই বা নিষ্ক্রিয়।');
+      }
+
       const instagram = getInstagramIntegrationReadiness({
         connectedInstagramCount: igValidAccounts.length,
         oauthAuthorized: igOauthAuthorized,
@@ -522,6 +613,7 @@ export function registerSalesCrmRoutes(app: Express): void {
         webhookSubscribed: igWebhookSubscribed,
         messagingPermissionAvailable: igMessagingPerm,
         salesAgentActive: igSalesAgentActive,
+        blockers: igBlockers,
       });
 
       res.setHeader('Cache-Control', 'no-store');

@@ -44,6 +44,7 @@ export interface ChannelIntegrationReadiness {
   webhookPath: string;
   requiredPermissions: string[];
   missingEnvVars: string[];
+  blockers?: string[];
   appReviewRequirements: string[];
   lastCheckedAt: string;
 }
@@ -100,6 +101,7 @@ export function buildFacebookMessengerReadiness(params: {
   messagingPermissionAvailable: boolean;
   salesAgentActive: boolean;
   connectedAccountsCount: number;
+  blockers?: string[];
 }): ChannelIntegrationReadiness {
   const readyForOAuth =
     Boolean(getPlatformCredential('META_APP_ID')) &&
@@ -126,6 +128,7 @@ export function buildFacebookMessengerReadiness(params: {
     webhookPath: '/api/webhooks/messenger',
     requiredPermissions: params.requiredPermissions,
     missingEnvVars: params.missingEnvVars,
+    blockers: params.blockers || [],
     appReviewRequirements: [
       'Facebook Page must be linked and authorized via official Meta OAuth.',
       'Meta App Review approval is required for pages_messaging and pages_manage_metadata in Live Mode.',
@@ -144,6 +147,7 @@ export function getInstagramIntegrationReadiness(params: {
   webhookSubscribed: boolean;
   messagingPermissionAvailable: boolean;
   salesAgentActive: boolean;
+  blockers?: string[];
 }): ChannelIntegrationReadiness {
   const appId = getPlatformCredential('META_APP_ID');
   const appSecret = getPlatformCredential('META_APP_SECRET');
@@ -176,6 +180,7 @@ export function getInstagramIntegrationReadiness(params: {
     webhookPath: '/api/webhooks/instagram',
     requiredPermissions: [...REQUIRED_INSTAGRAM_PERMISSIONS],
     missingEnvVars: missing,
+    blockers: params.blockers || [],
     appReviewRequirements: [
       'Instagram account must be a Professional (Business or Creator) account linked to a Facebook Page.',
       'Facebook Page permissions alone do NOT authorize Instagram messaging — instagram_basic and instagram_manage_messages must be granted explicitly.',

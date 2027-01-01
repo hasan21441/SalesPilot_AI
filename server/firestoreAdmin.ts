@@ -353,6 +353,56 @@ export async function fsListCollection(
   return (json.documents || []).map((d) => decodeFirestoreDoc(d));
 }
 
+/**
+ * Queries a subcollection or root collection filtered strictly by `ownerId == ownerId`
+ * using Firestore REST `:runQuery`. Unlike unfiltered `fsListCollection`, this satisfies
+ * security rules requiring `resource.data.ownerId == request.auth.uid` on `list`.
+ */
+export async function fsListCollectionByOwner(
+  ctx: ServerFirestoreContext,
+  colPath: string,
+  ownerId: string,
+  pageSize = 100
+): Promise<Record<string, unknown>[]> {
+  const parts = colPath.split('/').filter(Boolean);
+  if (parts.length === 0) return [];
+  const collectionId = parts[parts.length - 1];
+  const parentPath = parts.slice(0, -1).join('/');
+  const parentBase = parentPath ? docUrl(ctx, parentPath) : docUrl(ctx, '').replace(/\/$/, '');
+  const runQueryUrl = `${parentBase}:runQuery`;
+
+  const resp = await fetch(runQueryUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${ctx.bearerToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: 'ownerId' },
+            op: 'EQUAL',
+            value: { stringValue: ownerId },
+          },
+        },
+        limit: Math.min(300, Math.max(1, pageSize)),
+      },
+    }),
+  });
+  if (resp.status === 404) return [];
+  if (!resp.ok) {
+    throw new Error(`Firestore QUERY ${colPath} failed (${resp.status})`);
+  }
+  const rows = (await resp.json()) as Array<{
+    document?: { name?: string; fields?: Record<string, FirestoreValue> };
+  }>;
+  return rows
+    .map((r) => (r.document ? decodeFirestoreDoc(r.document) : null))
+    .filter((d): d is Record<string, unknown> => d !== null);
+}
+
 export async function fsPatchDoc(
   ctx: ServerFirestoreContext,
   docPath: string,

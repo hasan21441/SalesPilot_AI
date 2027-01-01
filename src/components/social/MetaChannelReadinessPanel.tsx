@@ -242,6 +242,20 @@ export function MetaChannelReadinessPanel({ refreshTrigger }: { refreshTrigger?:
                 )}
               </div>
 
+              {Array.isArray(data.blockers) && data.blockers.length > 0 && (
+                <div className="rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-900/50 p-2.5 space-y-1 text-[11px] text-amber-900 dark:text-amber-200">
+                  <div className="font-semibold">
+                    {bn ? 'পরবর্তী প্রয়োজনীয় ধাপ:' : 'Next steps required:'}
+                  </div>
+                  {data.blockers.map((item, i) => (
+                    <div key={i} className="flex items-start gap-1.5 leading-relaxed">
+                      <ShieldAlert size={12} className="shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                      <span>{item}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <div className="pt-1.5 border-t border-gray-100 dark:border-gray-800 space-y-1 text-[11px] text-gray-500 dark:text-gray-400">
                 {data.appReviewRequirements.map((reqText, i) => (
                   <div key={i} className="flex items-start gap-1.5">

@@ -110,7 +110,7 @@ import {
   getSteadfastStatusByTrackingCode,
   validateSteadfastBookingInput,
 } from './server/steadfastService.ts';
-import { fsListCollection } from './server/firestoreAdmin.ts';
+import { fsListCollection, fsListCollectionByOwner } from './server/firestoreAdmin.ts';
 import { buildOrdersCsv, type CsvExportOrderRow } from './src/utils/csvExport.ts';
 import crypto from 'node:crypto';
 import {
@@ -1332,9 +1332,10 @@ export async function createApp() {
 
     try {
       const callerCtx = buildCallerContext(authUser.rawToken);
-      const fsDocs = await fsListCollection(
+      const fsDocs = await fsListCollectionByOwner(
         callerCtx,
         `tenants/${tenantResult.tenantId}/facebookPages`,
+        tenantResult.tenantId,
         50
       );
       for (const d of fsDocs) {
