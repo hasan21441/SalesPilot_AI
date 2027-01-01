@@ -63,3 +63,13 @@ export interface PageAISettings {
   updatedAt: string;
 }
 
+export interface PageWebhookStatus {
+  ok: boolean;
+  pageId: string;
+  subscribed: boolean;
+  fields: string[];
+  appMatched: boolean;
+  error?: string;
+  checkedAt: string;
+  message?: string;
+}

@@ -13,23 +13,25 @@ import {
   saveServerConversationMessage,
 } from './firestoreAdmin.ts';
 import {
-  generateMessengerAIReplyViaProvider,
   isGeminiConfigured,
   isGroqConfigured,
   isOpenAIConfigured,
 } from './aiProvider.ts';
-import { getPlatformCredential, hydratePlatformSecretsFromFirestore } from './platformSecretsVault.ts';
+import {
+  getPlatformCredential,
+  hydratePlatformSecretsFromFirestore,
+} from './platformSecretsVault.ts';
 import { getDefaultAIProviderSettings } from './aiProviderConfig.ts';
 import { getRuntimeAppUrl } from './envConfig.ts';
 import {
   fetchMessengerCustomerProfile,
-  lookupApiSentMessage,
   sendMessengerTextMessage,
 } from './messengerService.ts';
+import { resolvePageForWebhookWithFirestore } from './metaTokenVault.ts';
 import {
-  getPageAISettingsWithFirestore,
-  resolvePageForWebhookWithFirestore,
-} from './metaTokenVault.ts';
+  isWebhookEchoFromOurApp,
+  runSalesAgentReplyPipeline,
+} from './salesAgentService.ts';
 import {
   extractCommentEventsFromWebhook,
   processFeedCommentEvent,
@@ -308,9 +310,15 @@ async function handleSingleMessagingEvent(
     }
   }
 
-  // Handle Page echo events (distinguish API-sent AI messages vs manual Page admin replies)
+  // Handle Page echo events (distinguish API-sent AI/dashboard messages vs manual Page admin replies)
   if (isEcho) {
-    if (!mid || lookupApiSentMessage(mid)) {
+    const fromOurApp = await isWebhookEchoFromOurApp({
+      firestoreCtx: adminCtx,
+      tenantId: resolvedPage.tenantId,
+      mid,
+      echoAppId: event.message?.app_id,
+    });
+    if (fromOurApp) {
       logEvent({ outcome: 'echo_api_ignored', tenantId: resolvedPage.tenantId, pageId });
       return;
     }
@@ -491,38 +499,6 @@ async function handleSingleMessagingEvent(
     return;
   }
 
-  // Load per-page settings and apply them to tenantContext
-  const pageSettings = await getPageAISettingsWithFirestore(resolvedPage.tenantId, pageId, adminCtx).catch(() => null);
-  const effectiveTenantContext = applyPageSettingsToTenantContext(tenantContext, pageSettings);
-
-  // Phase 8 Global SaaS & Page Admin Kill-Switch Gate
-  const [sysSettings, pageAdminDisabled] = await Promise.all([
-    getPlatformSystemSettings(adminCtx).catch(() => null),
-    isPageAIDisabledByAdmin(pageId, adminCtx).catch(() => false),
-  ]);
-  if (
-    sysSettings &&
-    (!sysSettings.globalAIEnabled || !sysSettings.salesAgentEnabled || sysSettings.maintenanceMode)
-  ) {
-    logEvent({
-      outcome: 'ai_blocked_global_setting',
-      tenantId: resolvedPage.tenantId,
-      pageId,
-      maintenanceMode: sysSettings.maintenanceMode,
-      globalAIEnabled: sysSettings.globalAIEnabled,
-      salesAgentEnabled: sysSettings.salesAgentEnabled,
-    });
-    return;
-  }
-  if (pageAdminDisabled) {
-    logEvent({
-      outcome: 'ai_blocked_admin_page_override',
-      tenantId: resolvedPage.tenantId,
-      pageId,
-    });
-    return;
-  }
-
   // Phase 7 + Configurable Credit Gate: Check balance vs configured minimum charge (unless Unlimited AI is active)
   const [creditBalance, creditPricing] = await Promise.all([
     getTenantCreditBalance(adminCtx, resolvedPage.tenantId).catch(() => null),
@@ -567,38 +543,40 @@ async function handleSingleMessagingEvent(
   // Hydrate server-side API keys (GROQ_API_KEY, etc.) from Firestore vault on cold starts
   await hydratePlatformSecretsFromFirestore(adminCtx).catch(() => false);
 
-  // Apply configurable per-page / AI agent auto-reply delay (capped at 8s for serverless responsiveness)
-  const autoReplyDelay = effectiveTenantContext.personality.autoReplyDelaySec;
-  if (autoReplyDelay > 0) {
-    const delayMs = Math.min(8000, Math.max(0, Math.round(autoReplyDelay * 1000)));
-    if (delayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-  }
-
-  // Generate AI response using the configured active AI provider (Groq openai/gpt-oss-120b)
-  const aiResult = await generateMessengerAIReplyViaProvider({
+  // Delegate to dedicated Sales Agent service (strictly reuses existing Groq openai/gpt-oss-120b)
+  const pipeline = await runSalesAgentReplyPipeline({
     firestoreCtx: adminCtx,
-    tenantContext: effectiveTenantContext,
+    tenantContext,
     pageId,
+    pageAgentEnabled: resolvedPage.aiAgentEnabled,
     conversationId: conv.conversationId,
     history: existingHistory,
     latestCustomerText: incomingText,
   });
 
-  if (!aiResult.ok || !aiResult.replyText) {
+  if (!pipeline.gate.allowed) {
+    logEvent({
+      outcome: `ai_blocked_${pipeline.gate.reason}`,
+      tenantId: resolvedPage.tenantId,
+      pageId,
+    });
+    return;
+  }
+
+  const aiResult = pipeline.aiResult;
+  if (!aiResult || !aiResult.ok || !aiResult.replyText) {
     // NEVER send technical errors to customers; keep chat available for human takeover
     logEvent({
       outcome: 'ai_generation_failed',
       tenantId: resolvedPage.tenantId,
       pageId,
       conversationId: conv.conversationId,
-      provider: aiResult.provider,
-      model: aiResult.model,
-      fallbackUsed: aiResult.fallbackUsed,
-      requestId: aiResult.requestId || undefined,
-      errorCode: aiResult.errorCode,
-      latencyMs: aiResult.latencyMs,
+      provider: aiResult?.provider,
+      model: aiResult?.model,
+      fallbackUsed: aiResult?.fallbackUsed,
+      requestId: aiResult?.requestId || undefined,
+      errorCode: aiResult?.errorCode || 'EMPTY_AI_RESULT',
+      latencyMs: aiResult?.latencyMs,
     });
     return;
   }

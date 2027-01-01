@@ -28,10 +28,12 @@ import {
   disconnectMetaPage,
   fetchAvailableMetaPages,
   fetchMetaPageSettings,
+  fetchMetaPageWebhookStatus,
   fetchMetaPagesStatusFromServer,
   listConnectedFacebookPagesFromFirestore,
   saveMetaPageSettings,
   startMetaOAuthFlow,
+  subscribeMetaPageWebhook,
   toggleMetaPageAI,
   validateMetaPageToken,
 } from '../services/metaService';
@@ -43,6 +45,7 @@ import type {
   MetaAvailablePagesResponse,
   MetaConfigStatus,
   PageAISettings,
+  PageWebhookStatus,
 } from '../types/meta';
 
 const STATUS_META: Record<
@@ -101,7 +104,7 @@ function isTrustedOAuthOrigin(origin: string): boolean {
 }
 
 export function PagesView() {
-  const { channels, setChannels, refreshFacebookPages, showToast } = useApp();
+  const { channels, setChannels, orders, refreshFacebookPages, showToast } = useApp();
   const { currentUser, isEmailVerified, tenantId } = useAuth();
 
   const [loading, setLoading] = useState(true);
@@ -118,12 +121,14 @@ export function PagesView() {
   // Action states
   const [validatingPageId, setValidatingPageId] = useState<string | null>(null);
   const [togglingAiPageId, setTogglingAiPageId] = useState<string | null>(null);
+  const [subscribingWebhookPageId, setSubscribingWebhookPageId] = useState<string | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<ConnectedFacebookPage | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
   const [channelInfoModal, setChannelInfoModal] = useState<'instagram' | 'whatsapp' | null>(null);
   const [pageStatsMap, setPageStatsMap] = useState<
     Record<string, { totalConversations: number; unreadCount: number }>
   >({});
+  const [webhookStatusMap, setWebhookStatusMap] = useState<Record<string, PageWebhookStatus>>({});
 
   // Per-page AI settings modal
   const [settingsTarget, setSettingsTarget] = useState<ConnectedFacebookPage | null>(null);
@@ -176,6 +181,23 @@ export function PagesView() {
       }
 
       setConnectedPages(mergedPages);
+
+      // Load real Meta webhook subscription status per active connected page (non-blocking)
+      const activePages = mergedPages.filter((p) => p.connectionStatus !== 'Disconnected');
+      if (activePages.length > 0) {
+        void Promise.all(
+          activePages.map(async (p) => {
+            const ws = await fetchMetaPageWebhookStatus(currentUser, p.pageId);
+            return [p.pageId, ws] as const;
+          })
+        ).then((entries) => {
+          const next: Record<string, PageWebhookStatus> = {};
+          for (const [pid, ws] of entries) next[pid] = ws;
+          setWebhookStatusMap(next);
+        });
+      } else {
+        setWebhookStatusMap({});
+      }
 
       const ownerKey = tenantId || currentUser.uid;
       try {
@@ -459,6 +481,21 @@ export function PagesView() {
     }
   };
 
+  const handleSubscribeWebhook = async (page: ConnectedFacebookPage) => {
+    if (!currentUser || page.connectionStatus === 'Disconnected') return;
+    setSubscribingWebhookPageId(page.pageId);
+    setErrorBanner(null);
+    try {
+      const res = await subscribeMetaPageWebhook(currentUser, page.pageId);
+      setWebhookStatusMap((prev) => ({ ...prev, [page.pageId]: res }));
+      showToast(res.message || `“${page.pageName}” পেজে Webhook চালু হয়েছে!`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Webhook চালু করা যায়নি।');
+    } finally {
+      setSubscribingWebhookPageId(null);
+    }
+  };
+
   const handleCopyRedirectUri = async () => {
     const uri = metaConfig?.redirectUri || `${window.location.origin}/api/meta/oauth/callback`;
     try {
@@ -596,12 +633,12 @@ export function PagesView() {
         </div>
       )}
 
-      {/* Security & Phase 5 Live Notice */}
+      {/* Security & Independent Sales Agent Notice */}
       <div className="p-3.5 rounded-2xl bg-white border border-gray-200/80 text-xs text-gray-600 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
         <div className="flex items-start sm:items-center gap-2">
           <ShieldCheck size={16} className="text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
           <span>
-            পেজ টোকেন সম্পূর্ণভাবে সার্ভারে AES-256-GCM এনক্রিপ্ট করে সংরক্ষিত থাকে — ব্রাউজার বা ক্লায়েন্ট Firestore-এ কখনো পাঠানো হয় না। সংযুক্ত পেজগুলোতে SalesPilot Groq AI অটো-রিপ্লাই আপনার সেটিংস অনুযায়ী কাজ করে।
+            পেজ টোকেন সম্পূর্ণভাবে সার্ভারে AES-256-GCM এনক্রিপ্ট করে সংরক্ষিত থাকে। Facebook Messenger Sales Agent বিদ্যমান Groq AI (<code className="font-mono text-[11px]">openai/gpt-oss-120b</code>) ব্যবহার করে ড্যাশবোর্ডের AI Assistant থেকে সম্পূর্ণ আলাদাভাবে কাজ করে।
           </span>
         </div>
         <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-gray-100 text-gray-600 font-semibold whitespace-nowrap shrink-0 self-start sm:self-center">
@@ -609,6 +646,41 @@ export function PagesView() {
           Graph {metaConfig?.graphApiVersion || 'v22.0'}
         </span>
       </div>
+
+      {/* Separate Sales Agent Analytics Strip (real Firestore data only) */}
+      {currentUser && connectedPages.length > 0 && (() => {
+        const totalConnected = connectedPages.filter((p) => p.connectionStatus === 'Connected').length;
+        const activeSalesPages = connectedPages.filter(
+          (p) => p.connectionStatus === 'Connected' && p.aiAgentEnabled
+        ).length;
+        const totalChats = Object.values(pageStatsMap).reduce((sum, s) => sum + s.totalConversations, 0);
+        const totalUnread = Object.values(pageStatsMap).reduce((sum, s) => sum + s.unreadCount, 0);
+        const aiSalesOrders = orders.filter((o) => o.source === 'messenger_ai').length;
+        return (
+          <section className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <div className="bg-white rounded-2xl border border-gray-200/80 px-4 py-3">
+              <div className="text-[11px] font-medium text-gray-500">সংযুক্ত পেজ</div>
+              <div className="text-lg font-bold text-gray-900 tabular-nums mt-0.5">{totalConnected}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 px-4 py-3">
+              <div className="text-[11px] font-medium text-gray-500">Sales Agent চালু</div>
+              <div className="text-lg font-bold text-emerald-700 tabular-nums mt-0.5">{activeSalesPages}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 px-4 py-3">
+              <div className="text-[11px] font-medium text-gray-500">মোট চ্যাট</div>
+              <div className="text-lg font-bold text-gray-900 tabular-nums mt-0.5">{totalChats}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 px-4 py-3">
+              <div className="text-[11px] font-medium text-gray-500">অপঠিত চ্যাট</div>
+              <div className="text-lg font-bold text-[#D9571A] tabular-nums mt-0.5">{totalUnread}</div>
+            </div>
+            <div className="bg-white rounded-2xl border border-gray-200/80 px-4 py-3 col-span-2 sm:col-span-1">
+              <div className="text-[11px] font-medium text-gray-500">AI সেলস অর্ডার</div>
+              <div className="text-lg font-bold text-[#D9571A] tabular-nums mt-0.5">{aiSalesOrders}</div>
+            </div>
+          </section>
+        );
+      })()}
 
       {/* B. Available Pages Selection (Shown after successful Meta OAuth) */}
       {pendingSelection && pendingSelection.hasPendingSelection && (
@@ -884,13 +956,42 @@ export function PagesView() {
                       </div>
                     </div>
                     <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-gray-200/70">
+                      <span className="text-gray-600">Webhook স্ট্যাটাস:</span>
+                      {(() => {
+                        const ws = webhookStatusMap[page.pageId];
+                        if (isDisconnected) {
+                          return <span className="font-medium text-gray-400">বিচ্ছিন্ন</span>;
+                        }
+                        if (!ws) {
+                          return <span className="font-medium text-gray-500">যাচাই হচ্ছে...</span>;
+                        }
+                        if (ws.subscribed) {
+                          return (
+                            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700">
+                              <CheckCircle2 size={12} /> সক্রিয়
+                            </span>
+                          );
+                        }
+                        return (
+                          <button
+                            type="button"
+                            disabled={subscribingWebhookPageId === page.pageId}
+                            onClick={() => void handleSubscribeWebhook(page)}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-900 font-semibold disabled:opacity-60"
+                          >
+                            {subscribingWebhookPageId === page.pageId ? 'চালু হচ্ছে...' : 'Webhook চালু করুন'}
+                          </button>
+                        );
+                      })()}
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-gray-200/70">
                       <span className="text-gray-700 font-semibold inline-flex items-center gap-1.5">
                         {page.aiAgentEnabled && !isDisconnected ? (
                           <Sparkles size={13} className="text-emerald-600" />
                         ) : (
                           <Lock size={12} className="text-gray-400" />
                         )}
-                        AI অটো-রিপ্লাই
+                        Sales Agent (AI অটো-রিপ্লাই)
                       </span>
                       <div className="flex items-center gap-2">
                         <span
@@ -908,7 +1009,7 @@ export function PagesView() {
                           onChange={(val) => void handleTogglePageAI(page, val)}
                           tone="emerald"
                           size="sm"
-                          label={`Toggle AI auto-reply for ${page.pageName}`}
+                          label={`Toggle Sales Agent auto-reply for ${page.pageName}`}
                         />
                       </div>
                     </div>

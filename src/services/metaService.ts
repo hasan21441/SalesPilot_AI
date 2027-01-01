@@ -8,6 +8,7 @@ import type {
   MetaAvailablePagesResponse,
   MetaConfigStatus,
   PageAISettings,
+  PageWebhookStatus,
 } from '../types/meta';
 
 
@@ -319,3 +320,66 @@ export async function saveMetaPageSettings(
   }
   return data.settings;
 }
+
+export async function fetchMetaPageWebhookStatus(
+  user: User,
+  pageId: string
+): Promise<PageWebhookStatus> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/pages/${encodeURIComponent(pageId)}/webhook-status`,
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as Partial<PageWebhookStatus> & { error?: string };
+  if (!resp.ok) {
+    return {
+      ok: false,
+      pageId,
+      subscribed: false,
+      fields: [],
+      appMatched: false,
+      error: data.error || 'WEBHOOK_CHECK_FAILED',
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  return {
+    ok: Boolean(data.ok),
+    pageId: data.pageId || pageId,
+    subscribed: Boolean(data.subscribed),
+    fields: Array.isArray(data.fields) ? data.fields.map(String) : [],
+    appMatched: Boolean(data.appMatched),
+    error: data.error || '',
+    checkedAt: data.checkedAt || new Date().toISOString(),
+  };
+}
+
+export async function subscribeMetaPageWebhook(
+  user: User,
+  pageId: string
+): Promise<PageWebhookStatus> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/pages/${encodeURIComponent(pageId)}/subscribe-webhook`,
+    {
+      method: 'POST',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as Partial<PageWebhookStatus> & { error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || 'Webhook সাবস্ক্রাইব করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    pageId: data.pageId || pageId,
+    subscribed: Boolean(data.subscribed),
+    fields: Array.isArray(data.fields) ? data.fields.map(String) : [],
+    appMatched: Boolean(data.appMatched),
+    checkedAt: data.checkedAt || new Date().toISOString(),
+    message: data.message || 'Webhook সফলভাবে সক্রিয় হয়েছে।',
+  };
+}
+

@@ -38,6 +38,7 @@ import {
   getPendingSelection,
   getPendingSelectionWithPersistence,
   inspectMetaPageToken,
+  inspectPageWebhookSubscription,
   renderMetaCallbackHtml,
   savePendingSelection,
   savePendingSelectionWithPersistence,
@@ -1627,6 +1628,129 @@ export async function createApp() {
       ok: true,
       settings: saved,
       message: `"${record.pageName}"-এর কাস্টম AI সেটিংস সংরক্ষিত হয়েছে।`,
+    });
+  });
+
+  app.get('/api/meta/pages/:pageId/webhook-status', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+
+    const pageId = safeStr(req.params.pageId, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(pageId)) {
+      res.status(400).json({ error: 'অবৈধ Facebook Page ID।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    if (!record || record.connectionStatus === 'Disconnected') {
+      res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
+      return;
+    }
+
+    const decryptedToken = await getDecryptedPageTokenWithFirestore(
+      tenantResult.tenantId,
+      pageId
+    ).catch(() => null);
+    if (!decryptedToken) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: false,
+        pageId,
+        subscribed: false,
+        fields: [],
+        appMatched: false,
+        error: 'PAGE_TOKEN_MISSING',
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const status = await inspectPageWebhookSubscription(pageId, decryptedToken);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: status.ok,
+      pageId,
+      subscribed: status.subscribed,
+      fields: status.fields,
+      appMatched: status.appMatched,
+      error: status.error || '',
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/meta/pages/:pageId/subscribe-webhook', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({ error: 'Webhook সাবস্ক্রাইব করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+
+    const pageId = safeStr(req.params.pageId, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(pageId)) {
+      res.status(400).json({ error: 'অবৈধ Facebook Page ID।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    if (!record || record.connectionStatus === 'Disconnected') {
+      res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
+      return;
+    }
+
+    const decryptedToken = await getDecryptedPageTokenWithFirestore(
+      tenantResult.tenantId,
+      pageId
+    ).catch(() => null);
+    if (!decryptedToken) {
+      res.status(409).json({
+        error: 'সংরক্ষিত পেজ টোকেন পাওয়া যায়নি। অনুগ্রহ করে পেজটি পুনরায় সংযোগ করুন।',
+      });
+      return;
+    }
+
+    const sub = await subscribePageToAppWebhook(pageId, decryptedToken);
+    if (!sub.ok) {
+      res.status(502).json({
+        ok: false,
+        error:
+          sub.error === 'NETWORK_ERROR'
+            ? 'Meta Graph API-এর সাথে সংযোগে সমস্যা হয়েছে।'
+            : `Webhook সাবস্ক্রিপশন ব্যর্থ হয়েছে (${sub.error || 'UNKNOWN'})। pages_manage_metadata পারমিশন নিশ্চিত করুন।`,
+      });
+      return;
+    }
+
+    const verified = await inspectPageWebhookSubscription(pageId, decryptedToken);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      pageId,
+      subscribed: verified.ok ? verified.subscribed : true,
+      fields: verified.fields,
+      appMatched: verified.appMatched,
+      checkedAt: new Date().toISOString(),
+      message: `"${record.pageName}" পেজে Messenger Webhook সফলভাবে সক্রিয় করা হয়েছে।`,
     });
   });
 

@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getMetaGraphApiVersion } from './metaOAuth.ts';
-import { getAdminContext, type ServerFirestoreContext } from './firestoreAdmin.ts';
+import {
+  claimWebhookEventId,
+  getAdminContext,
+  type ServerFirestoreContext,
+} from './firestoreAdmin.ts';
 import {
   getDecryptedPageTokenWithFirestore,
   updatePageValidationRecordWithFirestore,
@@ -238,6 +242,14 @@ export async function sendMessengerTextMessage(
 
       if (resp.ok && data.message_id) {
         recordApiSentMessageId(data.message_id, input.pageId, input.tenantId, input.source);
+        if (adminCtx) {
+          await claimWebhookEventId(
+            adminCtx,
+            input.tenantId,
+            `sent_${data.message_id}`,
+            `sent_${input.source}`
+          ).catch(() => {});
+        }
         return {
           ok: true,
           messageId: data.message_id,

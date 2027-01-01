@@ -920,6 +920,64 @@ export async function subscribePageToAppWebhook(
   }
 }
 
+export async function inspectPageWebhookSubscription(
+  pageId: string,
+  pageAccessToken: string
+): Promise<{
+  ok: boolean;
+  subscribed: boolean;
+  fields: string[];
+  appMatched: boolean;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch(
+      `${graphBaseUrl()}/${encodeURIComponent(pageId)}/subscribed_apps?access_token=${encodeURIComponent(
+        pageAccessToken
+      )}`,
+      { method: 'GET' }
+    );
+    const json = (await resp.json().catch(() => ({}))) as {
+      data?: Array<{ id?: string; subscribed_fields?: string[] }>;
+      error?: MetaGraphErrorShape;
+    };
+    if (!resp.ok || !Array.isArray(json.data)) {
+      return {
+        ok: false,
+        subscribed: false,
+        fields: [],
+        appMatched: false,
+        error: json.error?.message || `HTTP_${resp.status}`,
+      };
+    }
+
+    const configuredAppId = (getPlatformCredential('META_APP_ID') || '').trim();
+    const matchedApp = configuredAppId
+      ? json.data.find((item) => String(item.id || '') === configuredAppId)
+      : json.data[0];
+
+    const fields = Array.isArray(matchedApp?.subscribed_fields)
+      ? matchedApp!.subscribed_fields.map(String)
+      : [];
+    const hasMessages = fields.includes('messages');
+
+    return {
+      ok: true,
+      subscribed: Boolean(matchedApp && hasMessages),
+      fields,
+      appMatched: Boolean(matchedApp),
+    };
+  } catch {
+    return {
+      ok: false,
+      subscribed: false,
+      fields: [],
+      appMatched: false,
+      error: 'NETWORK_ERROR',
+    };
+  }
+}
+
 export async function bestEffortRevokePageSubscription(
   pageId: string,
   pageAccessToken: string
