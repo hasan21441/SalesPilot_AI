@@ -2,6 +2,7 @@ import {
   collection,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   where,
@@ -13,6 +14,7 @@ export interface LiveMessengerConversation {
   conversationId: string;
   tenantId: string;
   pageId: string;
+  channel: 'facebook' | 'instagram';
   customerPsid: string;
   customerName: string;
   customerProfilePic: string;
@@ -80,6 +82,7 @@ export async function listLiveConversations(tenantId: string): Promise<LiveMesse
       conversationId: String(d.conversationId || docSnap.id),
       tenantId: String(d.tenantId || tenantId),
       pageId: String(d.pageId || ''),
+      channel: d.channel === 'instagram' ? 'instagram' : 'facebook',
       customerPsid: String(d.customerPsid || ''),
       customerName: String(d.customerName || 'Facebook Customer'),
       customerProfilePic: String(d.customerProfilePic || ''),
@@ -109,6 +112,61 @@ export async function listLiveConversations(tenantId: string): Promise<LiveMesse
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+export interface LivePageConversationStats {
+  totalConversations: number;
+  unreadCount: number;
+  lastActivityAt: string;
+}
+
+/**
+ * Real-time Firestore listener summarizing total conversations, unread count,
+ * and last activity timestamp per Facebook Page / Instagram account.
+ */
+export function subscribeLivePageConversationStats(
+  tenantId: string,
+  onStats: (statsByPageId: Record<string, LivePageConversationStats>, syncedAt: string) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const safeTenantId = tenantId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `tenants/${safeTenantId}/conversations`;
+  const q = query(
+    collection(db, 'tenants', safeTenantId, 'conversations'),
+    where('ownerId', '==', safeTenantId),
+    limit(150)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const stats: Record<string, LivePageConversationStats> = {};
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        const pageId = String(d.pageId || '').trim();
+        if (!pageId) return;
+        const lastAt = toIsoString(d.lastMessageAt || d.updatedAt);
+        const unread = Math.max(0, Number(d.unreadCount) || 0);
+        const prev = stats[pageId] || { totalConversations: 0, unreadCount: 0, lastActivityAt: '' };
+        stats[pageId] = {
+          totalConversations: prev.totalConversations + 1,
+          unreadCount: prev.unreadCount + unread,
+          lastActivityAt:
+            lastAt && (!prev.lastActivityAt || lastAt > prev.lastActivityAt)
+              ? lastAt
+              : prev.lastActivityAt,
+        };
+      });
+      onStats(stats, new Date().toISOString());
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Surfaced via onError callback
+      }
+    }
+  );
 }
 
 export async function listLiveConversationMessages(

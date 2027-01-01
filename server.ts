@@ -24,26 +24,46 @@ import { MissingEncryptionKeyError } from './server/metaCrypto.ts';
 import {
   META_CALLBACK_PATH,
   META_STATE_COOKIE_NAME,
+  REQUIRED_INSTAGRAM_PERMISSIONS,
   bestEffortRevokePageSubscription,
   buildMetaAuthorizeUrl,
+  clearPendingInstagramSelectionWithPersistence,
   clearPendingSelection,
   clearPendingSelectionWithPersistence,
   consumeMetaOAuthState,
   createMetaOAuthState,
   evaluatePageTasks,
   exchangeCodeForLongLivedUserToken,
+  fetchLinkedInstagramAccounts,
   fetchManagedFacebookPages,
   fetchUserPermissions,
   getMetaConfigStatus,
+  getPendingInstagramSelectionWithPersistence,
   getPendingSelection,
   getPendingSelectionWithPersistence,
+  inspectInstagramAccountToken,
   inspectMetaPageToken,
   inspectPageWebhookSubscription,
   renderMetaCallbackHtml,
+  savePendingInstagramSelectionWithPersistence,
   savePendingSelection,
   savePendingSelectionWithPersistence,
   subscribePageToAppWebhook,
 } from './server/metaOAuth.ts';
+import {
+  CrossTenantInstagramConflictError,
+  disconnectInstagramAccountWithFirestore,
+  getDecryptedInstagramTokenWithFirestore,
+  getInstagramAccountForTenant,
+  getInstagramAccountForTenantWithFirestore,
+  isInstagramConnectedByOtherTenant,
+  listSafeInstagramAccountsForTenantWithFirestore,
+  saveEncryptedInstagramConnection,
+  syncInstagramVaultToFirestore,
+  toClientSafeInstagramAccount,
+  updateInstagramValidationRecordWithFirestore,
+} from './server/instagramVault.ts';
+import { sendInstagramDirectMessage } from './server/instagramService.ts';
 import {
   CrossTenantPageConflictError,
   disconnectPageTokenWithFirestore,
@@ -486,8 +506,12 @@ export async function createApp() {
     next();
   });
 
-  // ---- Phase 5: Central Meta Messenger Webhook (MUST be mounted BEFORE express.json for exact raw-body HMAC verification) ----
-  const WEBHOOK_PATHS = ['/api/webhooks/messenger', '/api/facebook/webhook'];
+  // ---- Phase 5: Central Meta Messenger & Instagram Webhooks (MUST be mounted BEFORE express.json for exact raw-body HMAC verification) ----
+  const WEBHOOK_PATHS = [
+    '/api/webhooks/messenger',
+    '/api/facebook/webhook',
+    '/api/webhooks/instagram',
+  ];
 
   app.get(WEBHOOK_PATHS, async (req: Request, res: Response) => {
     await hydratePlatformSecretsFromFirestore().catch(() => false);
@@ -692,18 +716,59 @@ export async function createApp() {
 
     const pageId = safeStr(convDoc.pageId, 128);
     const customerPsid = safeStr(convDoc.customerPsid, 128);
+    const convChannel = safeStr(convDoc.channel, 32) === 'instagram' ? 'instagram' : 'facebook';
     if (!pageId || !customerPsid) {
-      res.status(400).json({ error: 'এই কনভারসেশনের Messenger তথ্য অসম্পূর্ণ।' });
+      res.status(400).json({ error: 'এই কনভারসেশনের মেসেজিং তথ্য অসম্পূর্ণ।' });
       return;
     }
 
-    const sendRes = await sendMessengerTextMessage({
-      tenantId: tenantResult.tenantId,
-      pageId,
-      recipientPsid: customerPsid,
-      text: replyText,
-      source: 'human_dashboard',
-    });
+    let sendRes: {
+      ok: boolean;
+      messageId: string;
+      errorCode: string;
+      errorMessage: string;
+      tokenInvalid?: boolean;
+    };
+
+    if (convChannel === 'instagram') {
+      const igToken = await getDecryptedInstagramTokenWithFirestore(
+        tenantResult.tenantId,
+        pageId
+      ).catch(() => null);
+      if (!igToken) {
+        sendRes = {
+          ok: false,
+          messageId: '',
+          errorCode: 'IG_TOKEN_MISSING',
+          errorMessage: 'এই Instagram অ্যাকাউন্টের অ্যাক্সেস টোকেন পাওয়া যায়নি। পুনরায় সংযোগ করুন।',
+          tokenInvalid: true,
+        };
+      } else {
+        sendRes = await sendInstagramDirectMessage({
+          igUserId: pageId,
+          recipientIgsid: customerPsid,
+          accessToken: igToken,
+          text: replyText,
+          tenantId: tenantResult.tenantId,
+          source: 'human_dashboard',
+        });
+        if (sendRes.tokenInvalid) {
+          await updateInstagramValidationRecordWithFirestore(tenantResult.tenantId, pageId, {
+            connectionStatus: 'Token Expired',
+            lastTokenValidationAt: new Date().toISOString(),
+            aiAgentEnabled: false,
+          }).catch(() => {});
+        }
+      }
+    } else {
+      sendRes = await sendMessengerTextMessage({
+        tenantId: tenantResult.tenantId,
+        pageId,
+        recipientPsid: customerPsid,
+        text: replyText,
+        source: 'human_dashboard',
+      });
+    }
 
     if (!sendRes.ok) {
       res.status(sendRes.tokenInvalid ? 401 : 502).json({
@@ -960,17 +1025,43 @@ export async function createApp() {
       return;
     }
 
+    const oauthChannel = verifiedState.channel === 'instagram' ? 'instagram' : 'facebook';
+
     if (!code) {
       res
         .status(400)
         .type('html')
-        .send(renderMetaCallbackHtml(false, 'Meta থেকে অথরাইজেশন কোড পাওয়া যায়নি।'));
+        .send(
+          renderMetaCallbackHtml(false, 'Meta থেকে অথরাইজেশন কোড পাওয়া যায়নি।', oauthChannel)
+        );
       return;
     }
 
     try {
       const { userAccessToken } = await exchangeCodeForLongLivedUserToken(code);
       const perms = await fetchUserPermissions(userAccessToken);
+
+      if (oauthChannel === 'instagram') {
+        const missingIgPerms = REQUIRED_INSTAGRAM_PERMISSIONS.filter(
+          (p) => !perms.granted.includes(p)
+        );
+        const accounts = await fetchLinkedInstagramAccounts(
+          userAccessToken,
+          perms.granted,
+          perms.declined
+        );
+        await savePendingInstagramSelectionWithPersistence({
+          uid: verifiedState.uid,
+          tenantId: verifiedState.tenantId,
+          grantedPermissions: perms.granted,
+          declinedPermissions: perms.declined,
+          missingPermissions: missingIgPerms,
+          accounts,
+        });
+        res.type('html').send(renderMetaCallbackHtml(true, undefined, 'instagram'));
+        return;
+      }
+
       const pages = await fetchManagedFacebookPages(userAccessToken, perms.granted, perms.declined);
 
       await savePendingSelectionWithPersistence({
@@ -982,7 +1073,7 @@ export async function createApp() {
         pages,
       });
 
-      res.type('html').send(renderMetaCallbackHtml(true));
+      res.type('html').send(renderMetaCallbackHtml(true, undefined, 'facebook'));
     } catch (err) {
       const status =
         typeof err === 'object' && err && 'metaStatus' in err
@@ -993,8 +1084,10 @@ export async function createApp() {
       const msg =
         err instanceof Error && err.message && err.message !== 'META_CREDENTIALS_MISSING'
           ? err.message
+          : oauthChannel === 'instagram'
+          ? 'Instagram Business অ্যাকাউন্ট তথ্য আনতে সমস্যা হয়েছে। আবার চেষ্টা করুন।'
           : 'Facebook পেজ তথ্য আনতে সমস্যা হয়েছে। আবার চেষ্টা করুন।';
-      res.status(safeStatus).type('html').send(renderMetaCallbackHtml(false, msg));
+      res.status(safeStatus).type('html').send(renderMetaCallbackHtml(false, msg, oauthChannel));
     }
   });
 
@@ -1247,9 +1340,17 @@ export async function createApp() {
       for (const d of fsDocs) {
         const pageId = String(d.pageId || d.__id || '').trim();
         if (!pageId) continue;
-        const connStatus = String(d.connectionStatus || 'Connected') as ReturnType<
-          typeof toClientSafePage
-        >['connectionStatus'];
+        const allowedStatuses = new Set([
+          'Connected',
+          'Token Expired',
+          'Reauthorization Required',
+          'Permission Missing',
+          'Disconnected',
+        ]);
+        const rawStatus = typeof d.connectionStatus === 'string' ? d.connectionStatus : '';
+        const connStatus = (allowedStatuses.has(rawStatus)
+          ? rawStatus
+          : 'Reauthorization Required') as ReturnType<typeof toClientSafePage>['connectionStatus'];
 
         if (byId.has(pageId)) continue;
         byId.set(pageId, {
@@ -1267,7 +1368,7 @@ export async function createApp() {
           tokenSecretReference: String(d.tokenSecretReference || ''),
           tokenExpiresAt: String(d.tokenExpiresAt || 'unknown'),
           lastTokenValidationAt: String(d.lastTokenValidationAt || ''),
-          aiAgentEnabled: connStatus === 'Connected' ? d.aiAgentEnabled !== false : Boolean(d.aiAgentEnabled),
+          aiAgentEnabled: connStatus === 'Connected' ? Boolean(d.aiAgentEnabled) : false,
           connectedAt: String(d.connectedAt || ''),
           updatedAt: String(d.updatedAt || ''),
         });
@@ -1282,6 +1383,7 @@ export async function createApp() {
     res.json({
       pages,
       config: getMetaConfigStatus(),
+      syncedAt: new Date().toISOString(),
     });
   });
 
@@ -1435,10 +1537,14 @@ export async function createApp() {
       return;
     }
 
+    let webhookUnsubscribed = false;
+    let webhookUnsubscribeError = '';
     try {
       const decryptedToken = await getDecryptedPageTokenWithFirestore(tenantResult.tenantId, pageId);
       if (decryptedToken) {
-        await bestEffortRevokePageSubscription(pageId, decryptedToken);
+        const unsub = await bestEffortRevokePageSubscription(pageId, decryptedToken);
+        webhookUnsubscribed = unsub.ok;
+        webhookUnsubscribeError = unsub.error || '';
       }
     } catch {
       // Proceed safely to local encrypted token invalidation and deletion
@@ -1475,7 +1581,11 @@ export async function createApp() {
     res.json({
       ok: true,
       page: toClientSafePage(updated),
-      message: `"${updated.pageName}" সফলভাবে ডিসকানেক্ট করা হয়েছে।`,
+      webhookUnsubscribed,
+      webhookUnsubscribeError,
+      message: webhookUnsubscribed
+        ? `"${updated.pageName}" সফলভাবে ডিসকানেক্ট হয়েছে, Webhook আনসাবস্ক্রাইব হয়েছে এবং AI অটোমেশন বন্ধ করা হয়েছে।`
+        : `"${updated.pageName}" ডিসকানেক্ট হয়েছে এবং সংরক্ষিত টোকেন মুছে ফেলা হয়েছে।`,
     });
   });
 
@@ -1609,6 +1719,18 @@ export async function createApp() {
     const rawInstructions = safeStr(req.body?.customInstructions, 1000);
     const rawWelcome = safeStr(req.body?.welcomeMessage, 400);
     const rawBusinessName = safeStr(req.body?.businessNameOverride, 160);
+    const rawBusinessInfo = safeStr(req.body?.businessInfoOverride, 1500);
+    const rawLang = safeStr(req.body?.languageOverride, 20);
+    const languageOverride: 'inherit' | 'auto' | 'bn' | 'en' | 'banglish' =
+      rawLang === 'auto' || rawLang === 'bn' || rawLang === 'en' || rawLang === 'banglish'
+        ? rawLang
+        : 'inherit';
+    const rawProductIds = Array.isArray(req.body?.connectedProductIds)
+      ? req.body.connectedProductIds
+          .filter((id: unknown): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id.trim()))
+          .map((id: string) => id.trim())
+          .slice(0, 100)
+      : [];
     const rawDelay = typeof req.body?.autoReplyDelaySec === 'number' ? req.body.autoReplyDelaySec : 0;
     const rawCollect =
       typeof req.body?.autoCollectOrderOverride === 'boolean'
@@ -1619,6 +1741,9 @@ export async function createApp() {
       customInstructions: rawInstructions,
       welcomeMessage: rawWelcome,
       businessNameOverride: rawBusinessName,
+      businessInfoOverride: rawBusinessInfo,
+      languageOverride,
+      connectedProductIds: rawProductIds,
       autoReplyDelaySec: Math.min(15, Math.max(0, Math.round(rawDelay))),
       autoCollectOrderOverride: rawCollect,
     });
@@ -1742,15 +1867,617 @@ export async function createApp() {
     }
 
     const verified = await inspectPageWebhookSubscription(pageId, decryptedToken);
+    const confirmedSubscribed = Boolean(verified.ok && verified.subscribed);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(confirmedSubscribed ? 200 : 502).json({
+      ok: confirmedSubscribed,
+      pageId,
+      subscribed: confirmedSubscribed,
+      fields: verified.fields,
+      appMatched: verified.appMatched,
+      error: confirmedSubscribed ? '' : verified.error || 'SUBSCRIPTION_NOT_CONFIRMED',
+      checkedAt: new Date().toISOString(),
+      message: confirmedSubscribed
+        ? `"${record.pageName}" পেজে Messenger Webhook সফলভাবে সক্রিয় ও যাচাই করা হয়েছে।`
+        : `"${record.pageName}" পেজে Webhook সাবস্ক্রিপশন Meta API দ্বারা নিশ্চিত করা যায়নি।`,
+    });
+  });
+
+  // ---- Official Instagram Business Messaging OAuth & Management APIs ----
+  app.get('/api/meta/instagram/oauth/start', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({
+        error: 'Instagram Business অ্যাকাউন্ট সংযোগ করতে আগে আপনার ইমেইল যাচাই করুন।',
+      });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const cfg = getMetaConfigStatus();
+    if (!cfg.configured) {
+      res.status(503).json({
+        error:
+          'Meta App কনফিগার করা নেই। Settings > Secrets প্যানেলে META_APP_ID এবং META_APP_SECRET যুক্ত করুন।',
+        missingEnvVars: cfg.missingEnvVars,
+      });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    const { state, nonce } = createMetaOAuthState({
+      uid: authUser.uid,
+      tenantId: tenantResult.tenantId,
+      email: authUser.email,
+      channel: 'instagram',
+    });
+    const authorizeUrl = buildMetaAuthorizeUrl(state, 'instagram');
+    if (!authorizeUrl) {
+      res.status(500).json({ error: 'Instagram OAuth URL তৈরি করা যায়নি।' });
+      return;
+    }
+
+    res.cookie(META_STATE_COOKIE_NAME, nonce, {
+      ...META_STATE_COOKIE_OPTS,
+      maxAge: 10 * 60 * 1000,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ url: authorizeUrl });
+  });
+
+  app.get('/api/meta/instagram/candidates', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    res.setHeader('Cache-Control', 'no-store');
+    const pending = await getPendingInstagramSelectionWithPersistence(
+      tenantResult.tenantId,
+      authUser.uid
+    );
+    if (!pending) {
+      res.json({
+        hasPendingSelection: false,
+        grantedPermissions: [],
+        declinedPermissions: [],
+        missingPermissions: [],
+        accounts: [],
+      });
+      return;
+    }
+
+    const safeCandidates = pending.accounts.map((a) => {
+      const existing = getInstagramAccountForTenant(tenantResult.tenantId, a.igUserId);
+      return {
+        igUserId: a.igUserId,
+        igUsername: a.igUsername,
+        igName: a.igName,
+        igProfilePic: a.igProfilePic,
+        followersCount: a.followersCount,
+        linkedPageId: a.linkedPageId,
+        linkedPageName: a.linkedPageName,
+        hasMessagingPermission: a.hasMessagingPermission,
+        alreadyConnectedByMe: Boolean(existing && existing.connectionStatus !== 'Disconnected'),
+        connectedByOtherTenant: isInstagramConnectedByOtherTenant(
+          a.igUserId,
+          tenantResult.tenantId
+        ),
+      };
+    });
+
+    res.json({
+      hasPendingSelection: true,
+      grantedPermissions: pending.grantedPermissions,
+      declinedPermissions: pending.declinedPermissions,
+      missingPermissions: pending.missingPermissions,
+      accounts: safeCandidates,
+    });
+  });
+
+  app.post('/api/meta/instagram/connect', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({
+        error: 'Instagram Business অ্যাকাউন্ট সংযোগ করতে আগে আপনার ইমেইল যাচাই করুন।',
+      });
+      return;
+    }
+
+    const rawIds: unknown[] = Array.isArray(req.body?.igUserIds) ? req.body.igUserIds : [];
+    const selectedIds: string[] = Array.from(
+      new Set<string>(
+        rawIds.filter(
+          (id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id)
+        )
+      )
+    ).slice(0, 20);
+    if (selectedIds.length === 0) {
+      res.status(400).json({ error: 'সংযোগ করতে অন্তত একটি Instagram Business অ্যাকাউন্ট নির্বাচন করুন।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const pending = await getPendingInstagramSelectionWithPersistence(
+      tenantResult.tenantId,
+      authUser.uid
+    );
+    if (!pending) {
+      res.status(409).json({
+        error: 'Instagram নির্বাচন সেশনের মেয়াদ শেষ হয়ে গেছে। অনুগ্রহ করে আবার সংযোগ শুরু করুন।',
+      });
+      return;
+    }
+
+    const connected: ReturnType<typeof toClientSafeInstagramAccount>[] = [];
+    const errors: Array<{ igUserId: string; error: string }> = [];
+
+    for (const igUserId of selectedIds) {
+      const candidate = pending.accounts.find((a) => a.igUserId === igUserId);
+      if (!candidate) {
+        errors.push({ igUserId, error: 'নির্বাচিত Instagram অ্যাকাউন্টটি অনুমোদিত তালিকায় পাওয়া যায়নি।' });
+        continue;
+      }
+
+      try {
+        const previousEntry = await getInstagramAccountForTenantWithFirestore(
+          tenantResult.tenantId,
+          candidate.igUserId
+        );
+        const inspected = await inspectInstagramAccountToken(
+          candidate.igUserId,
+          candidate.accessToken,
+          candidate.grantedPermissions
+        );
+
+        let webhookSubscribed = false;
+        let webhookFields: string[] = [];
+        if (inspected.connectionStatus === 'Connected' && candidate.linkedPageId) {
+          await subscribePageToAppWebhook(candidate.linkedPageId, candidate.accessToken).catch(
+            () => {}
+          );
+          const whCheck = await inspectPageWebhookSubscription(
+            candidate.linkedPageId,
+            candidate.accessToken
+          ).catch(() => null);
+          if (whCheck?.ok) {
+            webhookSubscribed = whCheck.subscribed;
+            webhookFields = whCheck.fields;
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const isConnectedStatus = inspected.connectionStatus === 'Connected';
+        const aiAgentEnabled = previousEntry
+          ? previousEntry.connectionStatus === 'Disconnected'
+            ? isConnectedStatus
+            : previousEntry.aiAgentEnabled
+          : isConnectedStatus;
+
+        const saved = saveEncryptedInstagramConnection({
+          igUserId: candidate.igUserId,
+          igUsername: candidate.igUsername,
+          igName: candidate.igName,
+          igProfilePic: candidate.igProfilePic,
+          followersCount: candidate.followersCount,
+          linkedPageId: candidate.linkedPageId,
+          linkedPageName: candidate.linkedPageName,
+          tenantId: tenantResult.tenantId,
+          connectedBy: authUser.uid,
+          accessToken: candidate.accessToken,
+          connectionStatus: inspected.connectionStatus,
+          grantedPermissions: inspected.grantedPermissions,
+          tokenExpiresAt: inspected.tokenExpiresAt,
+          dataAccessExpiresAt: inspected.dataAccessExpiresAt,
+          lastTokenValidationAt: nowIso,
+          webhookSubscribed,
+          webhookSubscribedFields: webhookFields,
+          aiAgentEnabled,
+        });
+
+        await syncInstagramVaultToFirestore(saved, {
+          previousSecretReference: previousEntry?.tokenSecretReference,
+          accessToken: candidate.accessToken,
+        });
+
+        connected.push(toClientSafeInstagramAccount(saved));
+      } catch (err) {
+        if (err instanceof CrossTenantInstagramConflictError) {
+          errors.push({
+            igUserId,
+            error: `"@${candidate.igUsername || candidate.igName}" অ্যাকাউন্টটি ইতিমধ্যেই অন্য একটি অ্যাকাউন্টের সাথে সংযুক্ত।`,
+          });
+          continue;
+        }
+        errors.push({
+          igUserId,
+          error: `"@${candidate.igUsername || candidate.igName}" সংযোগ সংরক্ষণে সমস্যা হয়েছে।`,
+        });
+      }
+    }
+
+    if (connected.length > 0 && errors.length === 0) {
+      await clearPendingInstagramSelectionWithPersistence(tenantResult.tenantId, authUser.uid);
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(connected.length > 0 ? 200 : 400).json({
+      ok: connected.length > 0,
+      connected,
+      errors,
+    });
+  });
+
+  app.get('/api/meta/instagram/status', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const accounts = await listSafeInstagramAccountsForTenantWithFirestore(
+      tenantResult.tenantId
+    );
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      pageId,
+      accounts: accounts.map(toClientSafeInstagramAccount),
+      config: {
+        ...getMetaConfigStatus(),
+        requiredPermissions: [...REQUIRED_INSTAGRAM_PERMISSIONS],
+      },
+    });
+  });
+
+  app.post('/api/meta/instagram/validate-token', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({ error: 'Instagram টোকেন যাচাই করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+
+    const igUserId = safeStr(req.body?.igUserId, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(igUserId)) {
+      res.status(400).json({ error: 'অবৈধ Instagram User ID।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const record = await getInstagramAccountForTenantWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    );
+    if (!record) {
+      res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Instagram অ্যাকাউন্টটি পাওয়া যায়নি।' });
+      return;
+    }
+
+    const decryptedToken = await getDecryptedInstagramTokenWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    ).catch(() => null);
+    const nowIso = new Date().toISOString();
+
+    if (!decryptedToken) {
+      const updated = await updateInstagramValidationRecordWithFirestore(
+        tenantResult.tenantId,
+        igUserId,
+        {
+          connectionStatus: 'Reauthorization Required',
+          lastTokenValidationAt: nowIso,
+          aiAgentEnabled: false,
+        }
+      );
+      res.json({
+        ok: false,
+        message: 'সংরক্ষিত Instagram টোকেন পাওয়া যায়নি। পুনরায় সংযোগ করুন।',
+        account: updated ? toClientSafeInstagramAccount(updated) : null,
+      });
+      return;
+    }
+
+    const inspected = await inspectInstagramAccountToken(
+      igUserId,
+      decryptedToken,
+      record.grantedPermissions
+    );
+    let webhookSubscribed = record.webhookSubscribed;
+    let webhookFields = record.webhookSubscribedFields;
+    if (inspected.connectionStatus === 'Connected' && record.linkedPageId) {
+      const wh = await inspectPageWebhookSubscription(record.linkedPageId, decryptedToken).catch(
+        () => null
+      );
+      if (wh?.ok) {
+        webhookSubscribed = wh.subscribed;
+        webhookFields = wh.fields;
+      }
+    }
+
+    const updated = await updateInstagramValidationRecordWithFirestore(
+      tenantResult.tenantId,
+      igUserId,
+      {
+        connectionStatus: inspected.connectionStatus,
+        grantedPermissions: inspected.grantedPermissions,
+        tokenExpiresAt: inspected.tokenExpiresAt,
+        dataAccessExpiresAt: inspected.dataAccessExpiresAt,
+        lastTokenValidationAt: nowIso,
+        webhookSubscribed,
+        webhookSubscribedFields: webhookFields,
+        aiAgentEnabled: inspected.connectionStatus === 'Connected' ? record.aiAgentEnabled : false,
+      }
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: inspected.connectionStatus === 'Connected',
+      message: inspected.message,
+      account: updated ? toClientSafeInstagramAccount(updated) : null,
+    });
+  });
+
+  app.post('/api/meta/instagram/disconnect', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({ error: 'Instagram ডিসকানেক্ট করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+
+    const igUserId = safeStr(req.body?.igUserId, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(igUserId)) {
+      res.status(400).json({ error: 'অবৈধ Instagram User ID।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    const updated = await disconnectInstagramAccountWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    );
+    if (!updated) {
+      res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Instagram অ্যাকাউন্টটি পাওয়া যায়নি।' });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      account: toClientSafeInstagramAccount(updated),
+      message: `"@${updated.igUsername || updated.igName}" সফলভাবে ডিসকানেক্ট করা হয়েছে।`,
+    });
+  });
+
+  app.post('/api/meta/instagram/:igUserId/ai-toggle', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({ error: 'AI স্ট্যাটাস পরিবর্তন করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+
+    const igUserId = safeStr(req.params.igUserId, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(igUserId)) {
+      res.status(400).json({ error: 'অবৈধ Instagram User ID।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    const record = await getInstagramAccountForTenantWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    );
+    if (!record || record.connectionStatus === 'Disconnected') {
+      res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Instagram অ্যাকাউন্টটি সংযুক্ত নয়।' });
+      return;
+    }
+
+    const aiEnabled = Boolean(req.body?.aiEnabled);
+    const updated = await updateInstagramValidationRecordWithFirestore(
+      tenantResult.tenantId,
+      igUserId,
+      { aiAgentEnabled: aiEnabled }
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      igUserId,
+      aiAgentEnabled: updated ? updated.aiAgentEnabled : aiEnabled,
+      message: aiEnabled
+        ? `"@${record.igUsername || record.igName}"-এ Sales Agent সক্রিয় হয়েছে।`
+        : `"@${record.igUsername || record.igName}"-এ Sales Agent স্থগিত করা হয়েছে।`,
+    });
+  });
+
+  app.get('/api/meta/instagram/:igUserId/webhook-status', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    const igUserId = safeStr(req.params.igUserId, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(igUserId)) {
+      res.status(400).json({ error: 'অবৈধ Instagram User ID।' });
+      return;
+    }
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const record = await getInstagramAccountForTenantWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    );
+    if (!record || record.connectionStatus === 'Disconnected') {
+      res.status(404).json({ error: 'Instagram অ্যাকাউন্ট পাওয়া যায়নি।' });
+      return;
+    }
+
+    const token = await getDecryptedInstagramTokenWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    ).catch(() => null);
+    if (!token || !record.linkedPageId) {
+      res.json({
+        ok: false,
+        igUserId,
+        subscribed: false,
+        fields: [],
+        appMatched: false,
+        error: 'TOKEN_OR_LINKED_PAGE_MISSING',
+        checkedAt: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const status = await inspectPageWebhookSubscription(record.linkedPageId, token);
+    if (status.ok) {
+      await updateInstagramValidationRecordWithFirestore(tenantResult.tenantId, igUserId, {
+        webhookSubscribed: status.subscribed,
+        webhookSubscribedFields: status.fields,
+      }).catch(() => {});
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: status.ok,
+      igUserId,
+      subscribed: status.subscribed,
+      fields: status.fields,
+      appMatched: status.appMatched,
+      error: status.error || '',
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  app.post('/api/meta/instagram/:igUserId/subscribe-webhook', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({ error: 'Instagram Webhook সাবস্ক্রাইব করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+    const igUserId = safeStr(req.params.igUserId, 128);
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(igUserId)) {
+      res.status(400).json({ error: 'অবৈধ Instagram User ID।' });
+      return;
+    }
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    await hydratePlatformSecretsFromFirestore().catch(() => false);
+    const record = await getInstagramAccountForTenantWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    );
+    if (!record || record.connectionStatus === 'Disconnected') {
+      res.status(404).json({ error: 'Instagram অ্যাকাউন্ট পাওয়া যায়নি।' });
+      return;
+    }
+
+    const token = await getDecryptedInstagramTokenWithFirestore(
+      tenantResult.tenantId,
+      igUserId
+    ).catch(() => null);
+    if (!token || !record.linkedPageId) {
+      res.status(409).json({
+        error: 'সংরক্ষিত Instagram টোকেন বা সংযুক্ত Facebook Page পাওয়া যায়নি।',
+      });
+      return;
+    }
+
+    const sub = await subscribePageToAppWebhook(record.linkedPageId, token);
+    if (!sub.ok) {
+      res.status(502).json({
+        ok: false,
+        error: `Instagram Webhook সাবস্ক্রিপশন ব্যর্থ (${sub.error || 'UNKNOWN'})। pages_manage_metadata পারমিশন নিশ্চিত করুন।`,
+      });
+      return;
+    }
+
+    const verified = await inspectPageWebhookSubscription(record.linkedPageId, token);
+    await updateInstagramValidationRecordWithFirestore(tenantResult.tenantId, igUserId, {
+      webhookSubscribed: verified.ok ? verified.subscribed : true,
+      webhookSubscribedFields: verified.fields,
+    }).catch(() => {});
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      igUserId,
       subscribed: verified.ok ? verified.subscribed : true,
       fields: verified.fields,
       appMatched: verified.appMatched,
       checkedAt: new Date().toISOString(),
-      message: `"${record.pageName}" পেজে Messenger Webhook সফলভাবে সক্রিয় করা হয়েছে।`,
+      message: `"@${record.igUsername || record.igName}"-এর লিঙ্কড পেজে Webhook সক্রিয় হয়েছে। Meta Dashboard-এ "instagram" অবজেক্টের "messages" ফিল্ড সাবস্ক্রাইব করা নিশ্চিত করুন।`,
     });
   });
 

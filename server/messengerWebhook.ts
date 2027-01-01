@@ -27,6 +27,15 @@ import {
   fetchMessengerCustomerProfile,
   sendMessengerTextMessage,
 } from './messengerService.ts';
+import {
+  fetchInstagramCustomerProfile,
+  sendInstagramDirectMessage,
+} from './instagramService.ts';
+import {
+  getDecryptedInstagramTokenWithFirestore,
+  resolveInstagramForWebhookWithFirestore,
+  updateInstagramValidationRecordWithFirestore,
+} from './instagramVault.ts';
 import { resolvePageForWebhookWithFirestore } from './metaTokenVault.ts';
 import {
   isWebhookEchoFromOurApp,
@@ -203,6 +212,13 @@ interface MetaMessagingEvent {
     title?: string;
     payload?: string;
   };
+  delivery?: {
+    mids?: string[];
+    watermark?: number;
+  };
+  read?: {
+    watermark?: number;
+  };
 }
 
 interface MetaWebhookBody {
@@ -226,16 +242,46 @@ export function getMessengerWebhookReadiness() {
     adminFirestoreConfigured: isAdminFirestoreConfigured(),
     webhookPath: '/api/webhooks/messenger',
     webhookAliasPath: '/api/facebook/webhook',
+    instagramWebhookPath: '/api/webhooks/instagram',
     webhookUrl: appUrl ? `${appUrl}/api/webhooks/messenger` : '',
     facebookWebhookUrl: appUrl ? `${appUrl}/api/facebook/webhook` : '',
+    instagramWebhookUrl: appUrl ? `${appUrl}/api/webhooks/instagram` : '',
   };
 }
 
 async function handleSingleMessagingEvent(
   entryPageId: string,
-  event: MetaMessagingEvent
+  event: MetaMessagingEvent,
+  webhookChannel: 'messenger' | 'instagram' = 'messenger'
 ): Promise<void> {
   const startedMs = Date.now();
+  const isIg = webhookChannel === 'instagram';
+  const convChannel: 'facebook' | 'instagram' = isIg ? 'instagram' : 'facebook';
+
+  // Handle delivery receipts and read watermarks cleanly without triggering AI replies
+  if (event.delivery) {
+    const pageIdForLog = (event.recipient?.id || entryPageId || '').trim();
+    logEvent({
+      outcome: 'delivery_event_received',
+      channel: webhookChannel,
+      pageId: pageIdForLog,
+      midsCount: Array.isArray(event.delivery.mids) ? event.delivery.mids.length : 0,
+      watermark: event.delivery.watermark || 0,
+    });
+    return;
+  }
+
+  if (event.read) {
+    const pageIdForLog = (event.recipient?.id || entryPageId || '').trim();
+    logEvent({
+      outcome: 'read_event_received',
+      channel: webhookChannel,
+      pageId: pageIdForLog,
+      watermark: event.read.watermark || 0,
+    });
+    return;
+  }
+
   const isEcho = Boolean(event.message?.is_echo);
   const pageId = isEcho
     ? (event.sender?.id || entryPageId || '').trim()
@@ -255,31 +301,62 @@ async function handleSingleMessagingEvent(
   }
 
   // Deduplicate event IDs immediately in memory
-  const dedupKey = mid ? `mid:${mid}` : `evt:${pageId}:${customerPsid}:${event.timestamp || 0}:${isEcho ? 'e' : 'm'}`;
+  const dedupKey = mid
+    ? `${webhookChannel}:mid:${mid}`
+    : `${webhookChannel}:evt:${pageId}:${customerPsid}:${event.timestamp || 0}:${isEcho ? 'e' : 'm'}`;
   if (!claimInMemoryEvent(dedupKey)) {
-    logEvent({ outcome: 'duplicate_skipped', pageId, eventType: isEcho ? 'echo' : 'message' });
+    logEvent({ outcome: 'duplicate_skipped', channel: webhookChannel, pageId, eventType: isEcho ? 'echo' : 'message' });
     return;
   }
 
   const adminCtx = await getAdminContext().catch((err) => {
     logEvent({
       outcome: 'admin_firestore_auth_error',
+      channel: webhookChannel,
       pageId,
       error: err instanceof Error ? err.message.slice(0, 120) : 'unknown',
     });
     return null;
   });
 
-  // Resolve owning tenant strictly via Firestore-backed Page vault directory
-  const resolvedPage = await resolvePageForWebhookWithFirestore(pageId, adminCtx);
+  // Resolve owning tenant strictly via the matching channel directory
+  const resolvedPage = isIg
+    ? await resolveInstagramForWebhookWithFirestore(pageId, adminCtx).then((ig) =>
+        ig
+          ? {
+              tenantId: ig.tenantId,
+              connectionStatus: ig.connectionStatus,
+              aiAgentEnabled: ig.aiAgentEnabled,
+              igUserId: ig.igUserId,
+              linkedPageId: ig.linkedPageId,
+            }
+          : null
+      )
+    : await resolvePageForWebhookWithFirestore(pageId, adminCtx).then((fb) =>
+        fb
+          ? {
+              tenantId: fb.tenantId,
+              connectionStatus: fb.connectionStatus,
+              aiAgentEnabled: fb.aiAgentEnabled,
+              igUserId: '',
+              linkedPageId: fb.pageId,
+            }
+          : null
+      );
+
   if (!resolvedPage) {
-    logEvent({ outcome: 'unregistered_page', pageId });
+    logEvent({
+      outcome: isIg ? 'unregistered_instagram_account' : 'unregistered_page',
+      channel: webhookChannel,
+      pageId,
+    });
     return;
   }
 
   if (resolvedPage.connectionStatus !== 'Connected') {
     logEvent({
-      outcome: 'page_not_connected',
+      outcome: isIg ? 'instagram_not_connected' : 'page_not_connected',
+      channel: webhookChannel,
       tenantId: resolvedPage.tenantId,
       pageId,
       status: resolvedPage.connectionStatus,
@@ -290,6 +367,7 @@ async function handleSingleMessagingEvent(
   if (!adminCtx) {
     logEvent({
       outcome: 'admin_firestore_not_configured',
+      channel: webhookChannel,
       tenantId: resolvedPage.tenantId,
       pageId,
     });
@@ -301,16 +379,21 @@ async function handleSingleMessagingEvent(
     const claimed = await claimWebhookEventId(
       adminCtx,
       resolvedPage.tenantId,
-      `evt_${mid}`,
+      `evt_${webhookChannel}_${mid}`,
       isEcho ? 'echo' : 'message'
     ).catch(() => true);
     if (!claimed) {
-      logEvent({ outcome: 'duplicate_firestore_skipped', tenantId: resolvedPage.tenantId, pageId });
+      logEvent({
+        outcome: 'duplicate_firestore_skipped',
+        channel: webhookChannel,
+        tenantId: resolvedPage.tenantId,
+        pageId,
+      });
       return;
     }
   }
 
-  // Handle Page echo events (distinguish API-sent AI/dashboard messages vs manual Page admin replies)
+  // Handle Page / IG echo events (distinguish API-sent AI/dashboard messages vs manual native replies)
   if (isEcho) {
     const fromOurApp = await isWebhookEchoFromOurApp({
       firestoreCtx: adminCtx,
@@ -319,7 +402,12 @@ async function handleSingleMessagingEvent(
       echoAppId: event.message?.app_id,
     });
     if (fromOurApp) {
-      logEvent({ outcome: 'echo_api_ignored', tenantId: resolvedPage.tenantId, pageId });
+      logEvent({
+        outcome: 'echo_api_ignored',
+        channel: webhookChannel,
+        tenantId: resolvedPage.tenantId,
+        pageId,
+      });
       return;
     }
 
@@ -329,6 +417,7 @@ async function handleSingleMessagingEvent(
       tenantId: resolvedPage.tenantId,
       pageId,
       customerPsid,
+      channel: convChannel,
     });
 
     if (incomingText) {
@@ -399,7 +488,7 @@ async function handleSingleMessagingEvent(
     return;
   }
 
-  const conversationId = buildConversationId(pageId, customerPsid);
+  const conversationId = buildConversationId(pageId, customerPsid, convChannel);
   const existingHistory = await listRecentServerMessages(
     adminCtx,
     resolvedPage.tenantId,
@@ -407,15 +496,33 @@ async function handleSingleMessagingEvent(
     16
   ).catch(() => []);
 
-  const profile =
-    existingHistory.length === 0
-      ? await fetchMessengerCustomerProfile(resolvedPage.tenantId, pageId, customerPsid, adminCtx)
-      : { name: '', profilePic: '' };
+  let profile: { name: string; profilePic: string } = { name: '', profilePic: '' };
+  if (existingHistory.length === 0) {
+    if (isIg) {
+      const igToken = await getDecryptedInstagramTokenWithFirestore(
+        resolvedPage.tenantId,
+        pageId,
+        adminCtx
+      ).catch(() => null);
+      if (igToken) {
+        const igProfile = await fetchInstagramCustomerProfile(customerPsid, igToken);
+        profile = { name: igProfile.name, profilePic: igProfile.profilePic };
+      }
+    } else {
+      profile = await fetchMessengerCustomerProfile(
+        resolvedPage.tenantId,
+        pageId,
+        customerPsid,
+        adminCtx
+      );
+    }
+  }
 
   const conv = await getOrCreateServerConversation(adminCtx, {
     tenantId: resolvedPage.tenantId,
     pageId,
     customerPsid,
+    channel: convChannel,
     customerName: profile.name || undefined,
     customerProfilePic: profile.profilePic || undefined,
   });
@@ -581,15 +688,60 @@ async function handleSingleMessagingEvent(
     return;
   }
 
-  // Send AI response via Meta Graph API (decrypting Page Access Token from Firestore)
-  const sendResult = await sendMessengerTextMessage({
-    tenantId: resolvedPage.tenantId,
-    pageId,
-    recipientPsid: customerPsid,
-    text: aiResult.replyText,
-    source: 'ai',
-    firestoreCtx: adminCtx,
-  });
+  // Send AI response via official Meta Graph API (Messenger OR Instagram Business Messaging)
+  let sendResult: {
+    ok: boolean;
+    messageId: string;
+    errorCode: string;
+    errorMessage: string;
+  };
+  if (isIg) {
+    const igToken = await getDecryptedInstagramTokenWithFirestore(
+      resolvedPage.tenantId,
+      pageId,
+      adminCtx
+    ).catch(() => null);
+    if (!igToken) {
+      sendResult = {
+        ok: false,
+        messageId: '',
+        errorCode: 'IG_TOKEN_MISSING',
+        errorMessage: 'Instagram অ্যাক্সেস টোকেন পাওয়া যায়নি।',
+      };
+    } else {
+      const igSend = await sendInstagramDirectMessage({
+        igUserId: pageId,
+        recipientIgsid: customerPsid,
+        accessToken: igToken,
+        text: aiResult.replyText,
+        tenantId: resolvedPage.tenantId,
+        source: 'ai',
+        firestoreCtx: adminCtx,
+      });
+      if (igSend.tokenInvalid) {
+        await updateInstagramValidationRecordWithFirestore(
+          resolvedPage.tenantId,
+          pageId,
+          {
+            connectionStatus: 'Token Expired',
+            lastTokenValidationAt: new Date().toISOString(),
+            aiAgentEnabled: false,
+          },
+          adminCtx
+        ).catch(() => {});
+      }
+      sendResult = igSend;
+    }
+  } else {
+    sendResult = await sendMessengerTextMessage({
+      tenantId: resolvedPage.tenantId,
+      pageId,
+      recipientPsid: customerPsid,
+      text: aiResult.replyText,
+      source: 'ai',
+      firestoreCtx: adminCtx,
+    });
+  }
 
   const replyIso = new Date().toISOString();
   await saveServerConversationMessage(adminCtx, {
@@ -752,7 +904,7 @@ export async function processMessengerWebhookPayload(body: unknown): Promise<voi
     const senderKey = (event.sender?.id || event.recipient?.id || '').trim();
     await enqueueByPage(`${webhookChannel}:${pageKey}:${senderKey}`, async () => {
       try {
-        await handleSingleMessagingEvent(entryPageId, event);
+        await handleSingleMessagingEvent(entryPageId, event, webhookChannel);
       } catch (err) {
         logEvent({
           outcome: 'event_processing_error',

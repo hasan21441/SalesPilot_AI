@@ -350,7 +350,7 @@ service cloud.firestore {
         && data.tenantId is string && data.tenantId == tenantId && isValidId(data.tenantId)
         && data.ownerId is string && data.ownerId == request.auth.uid && isValidId(data.ownerId)
         && data.pageId is string && isValidId(data.pageId)
-        && data.channel == 'facebook'
+        && data.channel in ['facebook', 'instagram']
         && data.customerPsid is string && data.customerPsid.size() >= 1 && data.customerPsid.size() <= 128
         && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 140
         && (!('customerProfilePic' in data) || (data.customerProfilePic is string && data.customerProfilePic.size() <= 800))
@@ -423,6 +423,14 @@ service cloud.firestore {
     }
 
     match /facebookPageDirectory/{pageId} {
+      allow read, write: if false;
+    }
+
+    match /instagramAccountDirectory/{igUserId} {
+      allow read, write: if false;
+    }
+
+    match /metaPendingOAuth/{pendingId} {
       allow read, write: if false;
     }
 

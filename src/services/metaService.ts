@@ -1,10 +1,13 @@
 import { type User } from 'firebase/auth';
-import { collection, getDocs, limit, query, where } from 'firebase/firestore';
+import { collection, getDocs, limit, onSnapshot, query, where } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType, withFirestoreRetry } from '../lib/firebase';
 import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 import type {
   ConnectedFacebookPage,
+  ConnectedInstagramAccount,
   FacebookConnectionStatus,
+  InstagramAvailableAccountsResponse,
+  InstagramWebhookStatus,
   MetaAvailablePagesResponse,
   MetaConfigStatus,
   PageAISettings,
@@ -118,7 +121,7 @@ export async function connectSelectedMetaPages(
 
 export async function fetchMetaPagesStatusFromServer(
   user: User
-): Promise<{ pages: ConnectedFacebookPage[]; config: MetaConfigStatus }> {
+): Promise<{ pages: ConnectedFacebookPage[]; config: MetaConfigStatus; syncedAt: string }> {
   const resp = await fetchWithFirebaseAuth(
     '/api/meta/pages/status',
     {
@@ -130,6 +133,7 @@ export async function fetchMetaPagesStatusFromServer(
   const data = (await resp.json()) as {
     pages?: ConnectedFacebookPage[];
     config?: MetaConfigStatus;
+    syncedAt?: string;
     error?: string;
   };
   if (!resp.ok || !data.config) {
@@ -138,6 +142,7 @@ export async function fetchMetaPagesStatusFromServer(
   return {
     pages: Array.isArray(data.pages) ? data.pages : [],
     config: data.config,
+    syncedAt: typeof data.syncedAt === 'string' && data.syncedAt ? data.syncedAt : new Date().toISOString(),
   };
 }
 
@@ -174,7 +179,13 @@ export async function validateMetaPageToken(
 export async function disconnectMetaPage(
   user: User,
   pageId: string
-): Promise<{ ok: boolean; message: string; page: ConnectedFacebookPage | null }> {
+): Promise<{
+  ok: boolean;
+  message: string;
+  page: ConnectedFacebookPage | null;
+  webhookUnsubscribed: boolean;
+  webhookUnsubscribeError?: string;
+}> {
   const resp = await fetchWithFirebaseAuth(
     '/api/meta/pages/disconnect',
     {
@@ -189,6 +200,8 @@ export async function disconnectMetaPage(
     ok?: boolean;
     message?: string;
     page?: ConnectedFacebookPage | null;
+    webhookUnsubscribed?: boolean;
+    webhookUnsubscribeError?: string;
     error?: string;
   };
   if (!resp.ok) {
@@ -198,6 +211,8 @@ export async function disconnectMetaPage(
     ok: Boolean(data.ok),
     message: data.message || 'পেজ ডিসকানেক্ট করা হয়েছে।',
     page: data.page || null,
+    webhookUnsubscribed: Boolean(data.webhookUnsubscribed),
+    webhookUnsubscribeError: data.webhookUnsubscribeError || '',
   };
 }
 
@@ -237,9 +252,7 @@ export async function listConnectedFacebookPagesFromFirestore(
         tokenExpiresAt: String(d.tokenExpiresAt || 'unknown'),
         lastTokenValidationAt: String(d.lastTokenValidationAt || ''),
         aiAgentEnabled:
-          connectionStatus === 'Connected'
-            ? d.aiAgentEnabled !== false
-            : Boolean(d.aiAgentEnabled),
+          connectionStatus === 'Connected' ? Boolean(d.aiAgentEnabled) : false,
         connectedAt: toIsoString(d.connectedAt),
         updatedAt: toIsoString(d.updatedAt),
       });
@@ -248,6 +261,62 @@ export async function listConnectedFacebookPagesFromFirestore(
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+/**
+ * Real-time Firestore listener for connected Facebook Pages scoped to the authenticated tenant.
+ */
+export function subscribeConnectedFacebookPages(
+  tenantId: string,
+  onPages: (pages: ConnectedFacebookPage[], syncedAt: string) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const safeTenantId = tenantId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `tenants/${safeTenantId}/facebookPages`;
+  const q = query(
+    collection(db, 'tenants', safeTenantId, 'facebookPages'),
+    where('ownerId', '==', safeTenantId),
+    limit(50)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const list: ConnectedFacebookPage[] = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        const connectionStatus = normalizeStatus(d.connectionStatus);
+        list.push({
+          pageId: String(d.pageId || docSnap.id),
+          pageName: String(d.pageName || 'Facebook Page'),
+          pagePicture: String(d.pagePicture || ''),
+          pageCategory: String(d.pageCategory || 'Facebook Page'),
+          tenantId: String(d.tenantId || safeTenantId),
+          connectedBy: String(d.connectedBy || ''),
+          connectionStatus,
+          grantedPermissions: Array.isArray(d.grantedPermissions)
+            ? d.grantedPermissions.map(String)
+            : [],
+          pageTasks: Array.isArray(d.pageTasks) ? d.pageTasks.map(String) : [],
+          tokenSecretReference: String(d.tokenSecretReference || ''),
+          tokenExpiresAt: String(d.tokenExpiresAt || 'unknown'),
+          lastTokenValidationAt: String(d.lastTokenValidationAt || ''),
+          aiAgentEnabled: connectionStatus === 'Connected' ? Boolean(d.aiAgentEnabled) : false,
+          connectedAt: toIsoString(d.connectedAt),
+          updatedAt: toIsoString(d.updatedAt),
+        });
+      });
+      list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      onPages(list, new Date().toISOString());
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Already surfaced via onError callback so listener does not crash React unmount
+      }
+    }
+  );
 }
 
 export async function toggleMetaPageAI(
@@ -382,4 +451,260 @@ export async function subscribeMetaPageWebhook(
     message: data.message || 'Webhook সফলভাবে সক্রিয় হয়েছে।',
   };
 }
+
+// ---------- Instagram Business Messaging Client APIs ----------
+
+export async function startInstagramOAuthFlow(user: User): Promise<string> {
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/instagram/oauth/start',
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as { url?: string; error?: string };
+  if (!resp.ok || !data.url) {
+    throw new Error(data.error || 'Instagram Business OAuth শুরু করা যায়নি।');
+  }
+  return data.url;
+}
+
+export async function fetchAvailableInstagramAccounts(
+  user: User
+): Promise<InstagramAvailableAccountsResponse> {
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/instagram/candidates',
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as InstagramAvailableAccountsResponse & { error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || 'পাওয়া Instagram Business অ্যাকাউন্টগুলো লোড করা যায়নি।');
+  }
+  return data;
+}
+
+export async function connectSelectedInstagramAccounts(
+  user: User,
+  igUserIds: string[]
+): Promise<{
+  ok: boolean;
+  connected: ConnectedInstagramAccount[];
+  errors: Array<{ igUserId: string; error: string }>;
+}> {
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/instagram/connect',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ igUserIds }),
+    },
+    { user }
+  );
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    connected?: ConnectedInstagramAccount[];
+    errors?: Array<{ igUserId: string; error: string }>;
+    error?: string;
+  };
+  if (!resp.ok && (!data.connected || data.connected.length === 0)) {
+    throw new Error(
+      data.error || data.errors?.[0]?.error || 'Instagram Business অ্যাকাউন্ট সংযোগ ব্যর্থ হয়েছে।'
+    );
+  }
+  return {
+    ok: Boolean(data.ok),
+    connected: Array.isArray(data.connected) ? data.connected : [],
+    errors: Array.isArray(data.errors) ? data.errors : [],
+  };
+}
+
+export async function fetchInstagramAccountsStatus(
+  user: User
+): Promise<{ accounts: ConnectedInstagramAccount[]; config: MetaConfigStatus }> {
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/instagram/status',
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as {
+    accounts?: ConnectedInstagramAccount[];
+    config?: MetaConfigStatus;
+    error?: string;
+  };
+  if (!resp.ok || !data.config) {
+    throw new Error(data.error || 'সংযুক্ত Instagram অ্যাকাউন্টের তথ্য লোড করা যায়নি।');
+  }
+  return {
+    accounts: Array.isArray(data.accounts) ? data.accounts : [],
+    config: data.config,
+  };
+}
+
+export async function validateInstagramToken(
+  user: User,
+  igUserId: string
+): Promise<{ ok: boolean; message: string; account: ConnectedInstagramAccount | null }> {
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/instagram/validate-token',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ igUserId }),
+    },
+    { user }
+  );
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    message?: string;
+    account?: ConnectedInstagramAccount | null;
+    error?: string;
+  };
+  if (!resp.ok && !data.account) {
+    throw new Error(data.error || 'Instagram টোকেন যাচাই করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    message: data.message || data.error || '',
+    account: data.account || null,
+  };
+}
+
+export async function disconnectInstagramAccount(
+  user: User,
+  igUserId: string
+): Promise<{ ok: boolean; message: string; account: ConnectedInstagramAccount | null }> {
+  const resp = await fetchWithFirebaseAuth(
+    '/api/meta/instagram/disconnect',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ igUserId }),
+    },
+    { user }
+  );
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    message?: string;
+    account?: ConnectedInstagramAccount | null;
+    error?: string;
+  };
+  if (!resp.ok) {
+    throw new Error(data.error || 'Instagram অ্যাকাউন্ট ডিসকানেক্ট করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    message: data.message || 'Instagram অ্যাকাউন্ট ডিসকানেক্ট করা হয়েছে।',
+    account: data.account || null,
+  };
+}
+
+export async function toggleInstagramAI(
+  user: User,
+  igUserId: string,
+  aiEnabled: boolean
+): Promise<{ ok: boolean; igUserId: string; aiAgentEnabled: boolean; message: string }> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/instagram/${encodeURIComponent(igUserId)}/ai-toggle`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ aiEnabled }),
+    },
+    { user }
+  );
+  const data = (await resp.json()) as {
+    ok?: boolean;
+    igUserId?: string;
+    aiAgentEnabled?: boolean;
+    message?: string;
+    error?: string;
+  };
+  if (!resp.ok) {
+    throw new Error(data.error || 'Instagram AI স্ট্যাটাস পরিবর্তন করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    igUserId: data.igUserId || igUserId,
+    aiAgentEnabled: Boolean(data.aiAgentEnabled),
+    message: data.message || '',
+  };
+}
+
+export async function fetchInstagramWebhookStatus(
+  user: User,
+  igUserId: string
+): Promise<InstagramWebhookStatus> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/instagram/${encodeURIComponent(igUserId)}/webhook-status`,
+    {
+      method: 'GET',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as Partial<InstagramWebhookStatus> & { error?: string };
+  if (!resp.ok) {
+    return {
+      ok: false,
+      igUserId,
+      linkedPageId: data.linkedPageId || '',
+      subscribed: false,
+      fields: [],
+      appMatched: false,
+      error: data.error || 'WEBHOOK_CHECK_FAILED',
+      checkedAt: new Date().toISOString(),
+    };
+  }
+  return {
+    ok: Boolean(data.ok),
+    igUserId: data.igUserId || igUserId,
+    linkedPageId: data.linkedPageId || '',
+    subscribed: Boolean(data.subscribed),
+    fields: Array.isArray(data.fields) ? data.fields.map(String) : [],
+    appMatched: Boolean(data.appMatched),
+    error: data.error || '',
+    checkedAt: data.checkedAt || new Date().toISOString(),
+  };
+}
+
+export async function subscribeInstagramWebhook(
+  user: User,
+  igUserId: string
+): Promise<InstagramWebhookStatus> {
+  const resp = await fetchWithFirebaseAuth(
+    `/api/meta/instagram/${encodeURIComponent(igUserId)}/subscribe-webhook`,
+    {
+      method: 'POST',
+      credentials: 'include',
+    },
+    { user }
+  );
+  const data = (await resp.json()) as Partial<InstagramWebhookStatus> & { error?: string };
+  if (!resp.ok) {
+    throw new Error(data.error || 'Instagram Webhook সাবস্ক্রাইব করা যায়নি।');
+  }
+  return {
+    ok: Boolean(data.ok),
+    igUserId: data.igUserId || igUserId,
+    linkedPageId: data.linkedPageId || '',
+    subscribed: Boolean(data.subscribed),
+    fields: Array.isArray(data.fields) ? data.fields.map(String) : [],
+    appMatched: Boolean(data.appMatched),
+    checkedAt: data.checkedAt || new Date().toISOString(),
+    message: data.message || 'Instagram Webhook সফলভাবে সক্রিয় হয়েছে।',
+  };
+}
+
 

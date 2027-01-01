@@ -639,6 +639,9 @@ export function applyPageSettingsToTenantContext(
     customInstructions?: string;
     welcomeMessage?: string;
     businessNameOverride?: string;
+    businessInfoOverride?: string;
+    languageOverride?: 'inherit' | 'auto' | 'bn' | 'en' | 'banglish';
+    connectedProductIds?: string[];
     autoReplyDelaySec?: number;
     autoCollectOrderOverride?: boolean;
   } | null
@@ -652,11 +655,38 @@ export function applyPageSettingsToTenantContext(
         .join('\n\n')
     : ctx.personality.customInstructions;
 
+  const nextLanguage: ServerAIPersonality['responseLanguage'] =
+    pageSettings.languageOverride && pageSettings.languageOverride !== 'inherit'
+      ? pageSettings.languageOverride
+      : ctx.personality.responseLanguage;
+
+  const pageBusinessInfo = pageSettings.businessInfoOverride?.trim() || '';
+  const mergedBusinessDescription = pageBusinessInfo
+    ? [ctx.knowledgeBase.businessDescription, `[Page "${mergedBusinessName}" info: ${pageBusinessInfo}]`]
+        .filter(Boolean)
+        .join('\n\n')
+    : ctx.knowledgeBase.businessDescription;
+
+  const linkedIds = Array.isArray(pageSettings.connectedProductIds)
+    ? pageSettings.connectedProductIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  const filteredProducts =
+    linkedIds.length > 0
+      ? ctx.products.filter((p) => linkedIds.includes(p.productId))
+      : ctx.products;
+
   return {
     ...ctx,
     businessName: mergedBusinessName,
+    products: filteredProducts,
+    knowledgeBase: {
+      ...ctx.knowledgeBase,
+      businessName: mergedBusinessName,
+      businessDescription: mergedBusinessDescription,
+    },
     personality: {
       ...ctx.personality,
+      responseLanguage: nextLanguage,
       greetingMessage: pageSettings.welcomeMessage?.trim() || ctx.personality.greetingMessage,
       customInstructions: mergedInstructions,
       autoReplyDelaySec:
@@ -671,8 +701,13 @@ export function applyPageSettingsToTenantContext(
   };
 }
 
-export function buildConversationId(pageId: string, customerPsid: string): string {
-  return sanitizeDocId(`fb_${pageId}_${customerPsid}`);
+export function buildConversationId(
+  pageId: string,
+  customerPsid: string,
+  channel: 'facebook' | 'instagram' = 'facebook'
+): string {
+  const prefix = channel === 'instagram' ? 'ig' : 'fb';
+  return sanitizeDocId(`${prefix}_${pageId}_${customerPsid}`);
 }
 
 export async function getOrCreateServerConversation(
@@ -681,12 +716,17 @@ export async function getOrCreateServerConversation(
     tenantId: string;
     pageId: string;
     customerPsid: string;
+    channel?: 'facebook' | 'instagram';
     customerName?: string;
     customerProfilePic?: string;
   }
 ): Promise<ServerConversation> {
+  const channel: 'facebook' | 'instagram' =
+    input.channel === 'instagram' ? 'instagram' : 'facebook';
+  const defaultCustomerName =
+    channel === 'instagram' ? 'Instagram Customer' : 'Facebook Customer';
   const tid = sanitizeDocId(input.tenantId);
-  const conversationId = buildConversationId(input.pageId, input.customerPsid);
+  const conversationId = buildConversationId(input.pageId, input.customerPsid, channel);
   const docPath = `tenants/${tid}/conversations/${conversationId}`;
   const existing = await fsGetDoc(ctx, docPath);
 
@@ -696,7 +736,7 @@ export async function getOrCreateServerConversation(
       tenantId: tid,
       pageId: asStr(existing.pageId, input.pageId),
       customerPsid: asStr(existing.customerPsid, input.customerPsid),
-      customerName: asStr(existing.customerName, input.customerName || 'Facebook Customer'),
+      customerName: asStr(existing.customerName, input.customerName || defaultCustomerName),
       customerProfilePic: asStr(existing.customerProfilePic, input.customerProfilePic || ''),
       phone: asStr(existing.phone, ''),
       address: asStr(existing.address, ''),
@@ -721,9 +761,9 @@ export async function getOrCreateServerConversation(
     tenantId: tid,
     ownerId: tid,
     pageId: sanitizeDocId(input.pageId),
-    channel: 'facebook',
+    channel,
     customerPsid: input.customerPsid.slice(0, 128),
-    customerName: (input.customerName || 'Facebook Customer').slice(0, 140),
+    customerName: (input.customerName || defaultCustomerName).slice(0, 140),
     customerProfilePic: (input.customerProfilePic || '').slice(0, 800),
     phone: '',
     address: '',
@@ -745,7 +785,7 @@ export async function getOrCreateServerConversation(
     tenantId: tid,
     pageId: sanitizeDocId(input.pageId),
     customerPsid: input.customerPsid.slice(0, 128),
-    customerName: (input.customerName || 'Facebook Customer').slice(0, 140),
+    customerName: (input.customerName || defaultCustomerName).slice(0, 140),
     customerProfilePic: (input.customerProfilePic || '').slice(0, 800),
     phone: '',
     address: '',

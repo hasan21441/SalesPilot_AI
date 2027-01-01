@@ -551,6 +551,9 @@ export interface PageAISettings {
   customInstructions: string;
   welcomeMessage: string;
   businessNameOverride: string;
+  businessInfoOverride: string;
+  languageOverride: 'inherit' | 'auto' | 'bn' | 'en' | 'banglish';
+  connectedProductIds: string[];
   autoReplyDelaySec: number;
   autoCollectOrderOverride?: boolean;
   updatedAt: string;
@@ -600,12 +603,26 @@ export async function getPageAISettingsWithFirestore(
         dirDoc.pageSettings
       ) {
         const s = dirDoc.pageSettings as Record<string, unknown>;
+        const langRaw = typeof s.languageOverride === 'string' ? s.languageOverride : 'inherit';
+        const languageOverride: PageAISettings['languageOverride'] =
+          langRaw === 'auto' || langRaw === 'bn' || langRaw === 'en' || langRaw === 'banglish'
+            ? langRaw
+            : 'inherit';
+        const connectedProductIds = Array.isArray(s.connectedProductIds)
+          ? s.connectedProductIds
+              .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+              .map((id) => id.trim().slice(0, 128))
+              .slice(0, 100)
+          : [];
         const settings: PageAISettings = {
           pageId,
           tenantId,
           customInstructions: typeof s.customInstructions === 'string' ? s.customInstructions : '',
           welcomeMessage: typeof s.welcomeMessage === 'string' ? s.welcomeMessage : '',
           businessNameOverride: typeof s.businessNameOverride === 'string' ? s.businessNameOverride : '',
+          businessInfoOverride: typeof s.businessInfoOverride === 'string' ? s.businessInfoOverride : '',
+          languageOverride,
+          connectedProductIds,
           autoReplyDelaySec: typeof s.autoReplyDelaySec === 'number' ? Math.min(15, Math.max(0, s.autoReplyDelaySec)) : 0,
           autoCollectOrderOverride: typeof s.autoCollectOrderOverride === 'boolean' ? s.autoCollectOrderOverride : undefined,
           updatedAt: typeof s.updatedAt === 'string' ? s.updatedAt : '',
@@ -620,7 +637,18 @@ export async function getPageAISettingsWithFirestore(
   }
 
   if (local && local.tenantId === tenantId) {
-    return local;
+    return {
+      ...local,
+      businessInfoOverride: typeof local.businessInfoOverride === 'string' ? local.businessInfoOverride : '',
+      languageOverride:
+        local.languageOverride === 'auto' ||
+        local.languageOverride === 'bn' ||
+        local.languageOverride === 'en' ||
+        local.languageOverride === 'banglish'
+          ? local.languageOverride
+          : 'inherit',
+      connectedProductIds: Array.isArray(local.connectedProductIds) ? local.connectedProductIds : [],
+    };
   }
 
   return {
@@ -629,6 +657,9 @@ export async function getPageAISettingsWithFirestore(
     customInstructions: '',
     welcomeMessage: '',
     businessNameOverride: '',
+    businessInfoOverride: '',
+    languageOverride: 'inherit',
+    connectedProductIds: [],
     autoReplyDelaySec: 0,
     updatedAt: '',
   };
@@ -641,6 +672,25 @@ export async function savePageAISettingsWithFirestore(
   ctx?: ServerFirestoreContext | null
 ): Promise<PageAISettings> {
   const current = await getPageAISettingsWithFirestore(tenantId, pageId, ctx);
+  const normalizedLang: PageAISettings['languageOverride'] =
+    patch.languageOverride === 'auto' ||
+    patch.languageOverride === 'bn' ||
+    patch.languageOverride === 'en' ||
+    patch.languageOverride === 'banglish' ||
+    patch.languageOverride === 'inherit'
+      ? patch.languageOverride
+      : current.languageOverride;
+
+  const normalizedProductIds = Array.isArray(patch.connectedProductIds)
+    ? Array.from(
+        new Set(
+          patch.connectedProductIds
+            .filter((id): id is string => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id.trim()))
+            .map((id) => id.trim())
+        )
+      ).slice(0, 100)
+    : current.connectedProductIds;
+
   const updated: PageAISettings = {
     pageId,
     tenantId,
@@ -656,6 +706,12 @@ export async function savePageAISettingsWithFirestore(
       typeof patch.businessNameOverride === 'string'
         ? patch.businessNameOverride.slice(0, 160)
         : current.businessNameOverride,
+    businessInfoOverride:
+      typeof patch.businessInfoOverride === 'string'
+        ? patch.businessInfoOverride.slice(0, 1500)
+        : current.businessInfoOverride,
+    languageOverride: normalizedLang,
+    connectedProductIds: normalizedProductIds,
     autoReplyDelaySec:
       typeof patch.autoReplyDelaySec === 'number'
         ? Math.min(15, Math.max(0, Math.round(patch.autoReplyDelaySec)))
@@ -663,7 +719,9 @@ export async function savePageAISettingsWithFirestore(
     autoCollectOrderOverride:
       typeof patch.autoCollectOrderOverride === 'boolean'
         ? patch.autoCollectOrderOverride
-        : current.autoCollectOrderOverride,
+        : patch.autoCollectOrderOverride === undefined
+          ? undefined
+          : current.autoCollectOrderOverride,
     updatedAt: new Date().toISOString(),
   };
 

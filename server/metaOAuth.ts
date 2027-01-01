@@ -47,12 +47,15 @@ const MAX_PENDING_STATES = 1000;
 const SELECTION_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const MAX_PENDING_SELECTIONS = 500;
 
+export type MetaOAuthChannel = 'facebook' | 'instagram';
+
 export interface PendingOAuthState {
   nonceHash: string;
   hmac: string;
   uid: string;
   tenantId: string;
   email: string;
+  channel: MetaOAuthChannel;
   expiresAt: number;
 }
 
@@ -67,6 +70,20 @@ export interface PendingMetaPageCandidate {
   declinedPermissions: string[];
 }
 
+export interface PendingInstagramAccountCandidate {
+  igUserId: string;
+  igUsername: string;
+  igName: string;
+  igProfilePic: string;
+  followersCount: number;
+  linkedPageId: string;
+  linkedPageName: string;
+  accessToken: string; // STRICTLY SERVER-ONLY — never serialized to browser
+  grantedPermissions: string[];
+  declinedPermissions: string[];
+  hasMessagingPermission: boolean;
+}
+
 export interface PendingSelectionBundle {
   uid: string;
   tenantId: string;
@@ -78,14 +95,27 @@ export interface PendingSelectionBundle {
   expiresAt: number;
 }
 
+export interface PendingInstagramSelectionBundle {
+  uid: string;
+  tenantId: string;
+  grantedPermissions: string[];
+  declinedPermissions: string[];
+  missingPermissions: string[];
+  accounts: PendingInstagramAccountCandidate[];
+  createdAt: number;
+  expiresAt: number;
+}
+
 const globalStore = globalThis as typeof globalThis & {
   __metaOAuthPendingStates?: Map<string, PendingOAuthState>;
   __metaPendingSelections?: Map<string, PendingSelectionBundle>;
+  __metaPendingIgSelections?: Map<string, PendingInstagramSelectionBundle>;
   __metaFallbackStateSecret?: string;
 };
 
 const pendingStates = (globalStore.__metaOAuthPendingStates ??= new Map());
 const pendingSelections = (globalStore.__metaPendingSelections ??= new Map());
+const pendingIgSelections = (globalStore.__metaPendingIgSelections ??= new Map());
 
 function getStateSecret(): string {
   const configured = getPlatformCredential('META_OAUTH_STATE_SECRET');
@@ -169,7 +199,9 @@ export function createMetaOAuthState(user: {
   uid: string;
   tenantId: string;
   email: string;
+  channel?: MetaOAuthChannel;
 }): { state: string; nonce: string } {
+  const channel: MetaOAuthChannel = user.channel === 'instagram' ? 'instagram' : 'facebook';
   const now = Date.now();
   for (const [key, entry] of pendingStates.entries()) {
     if (entry.expiresAt <= now) pendingStates.delete(key);
@@ -192,6 +224,7 @@ export function createMetaOAuthState(user: {
     uid: user.uid,
     tid: user.tenantId,
     em: user.email,
+    ch: channel,
     exp: expiresAt,
   };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
@@ -204,6 +237,7 @@ export function createMetaOAuthState(user: {
     uid: user.uid,
     tenantId: user.tenantId,
     email: user.email,
+    channel,
     expiresAt,
   });
 
@@ -213,7 +247,7 @@ export function createMetaOAuthState(user: {
 export function consumeMetaOAuthState(
   incomingState: string | undefined,
   cookieNonce: string | undefined
-): { uid: string; tenantId: string; email: string } | null {
+): { uid: string; tenantId: string; email: string; channel: MetaOAuthChannel } | null {
   if (!incomingState || !cookieNonce) return null;
   const now = Date.now();
   const actualNonceHash = sha256Hex(cookieNonce);
@@ -225,7 +259,12 @@ export function consumeMetaOAuthState(
     consumedStateHashes.set(sha256Hex(incomingState), entry.expiresAt);
     if (entry.expiresAt <= now) return null;
     if (!constantTimeEqualHex(entry.nonceHash, actualNonceHash)) return null;
-    return { uid: entry.uid, tenantId: entry.tenantId, email: entry.email };
+    return {
+      uid: entry.uid,
+      tenantId: entry.tenantId,
+      email: entry.email,
+      channel: entry.channel === 'instagram' ? 'instagram' : 'facebook',
+    };
   }
 
   // Stateless HMAC verification path (handles Vercel multi-instance OAuth redirects safely)
@@ -246,27 +285,48 @@ export function consumeMetaOAuthState(
       uid?: string;
       tid?: string;
       em?: string;
+      ch?: string;
       exp?: number;
     };
     if (!parsed || typeof parsed.exp !== 'number' || parsed.exp <= now) return null;
     if (!parsed.nh || !parsed.uid || !parsed.tid) return null;
     if (!constantTimeEqualHex(parsed.nh, actualNonceHash)) return null;
     consumedStateHashes.set(stateHash, parsed.exp);
-    return { uid: parsed.uid, tenantId: parsed.tid, email: parsed.em || '' };
+    return {
+      uid: parsed.uid,
+      tenantId: parsed.tid,
+      email: parsed.em || '',
+      channel: parsed.ch === 'instagram' ? 'instagram' : 'facebook',
+    };
   } catch {
     return null;
   }
 }
 
-export function buildMetaAuthorizeUrl(state: string): string | null {
+export function buildMetaAuthorizeUrl(
+  state: string,
+  channel: MetaOAuthChannel = 'facebook'
+): string | null {
   const creds = getMetaAppCredentials();
   if (!creds) return null;
   const version = getMetaGraphApiVersion();
+  const scopes =
+    channel === 'instagram'
+      ? Array.from(
+          new Set([
+            'public_profile',
+            'pages_show_list',
+            'pages_read_engagement',
+            'pages_manage_metadata',
+            ...REQUIRED_INSTAGRAM_PERMISSIONS,
+          ])
+        )
+      : [...REQUIRED_META_PERMISSIONS];
   const params = new URLSearchParams({
     client_id: creds.appId,
     redirect_uri: getMetaRedirectUri(),
     response_type: 'code',
-    scope: REQUIRED_META_PERMISSIONS.join(','),
+    scope: scopes.join(','),
     state,
     auth_type: 'rerequest',
   });
@@ -519,12 +579,30 @@ export async function clearPendingSelectionWithPersistence(
   }
 }
 
-export function renderMetaCallbackHtml(success: boolean, errorMessage?: string): string {
+export function renderMetaCallbackHtml(
+  success: boolean,
+  errorMessage?: string,
+  channel: MetaOAuthChannel = 'facebook'
+): string {
+  const successType = channel === 'instagram' ? 'INSTAGRAM_OAUTH_SUCCESS' : 'META_OAUTH_SUCCESS';
+  const errorType = channel === 'instagram' ? 'INSTAGRAM_OAUTH_ERROR' : 'META_OAUTH_ERROR';
   const payload = success
-    ? { type: 'META_OAUTH_SUCCESS' }
-    : { type: 'META_OAUTH_ERROR', error: errorMessage || 'Facebook সংযোগ সম্পন্ন করা যায়নি।' };
+    ? { type: successType, channel }
+    : {
+        type: errorType,
+        channel,
+        error:
+          errorMessage ||
+          (channel === 'instagram'
+            ? 'Instagram সংযোগ সম্পন্ন করা যায়নি।'
+            : 'Facebook সংযোগ সম্পন্ন করা যায়নি।'),
+      };
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
-  const heading = success ? 'Facebook অ্যাকাউন্ট যাচাই সম্পন্ন' : 'সংযোগ সম্পন্ন হয়নি';
+  const heading = success
+    ? channel === 'instagram'
+      ? 'Instagram অ্যাকাউন্ট যাচাই সম্পন্ন'
+      : 'Facebook অ্যাকাউন্ট যাচাই সম্পন্ন'
+    : 'সংযোগ সম্পন্ন হয়নি';
   const bodyText = success
     ? 'এই উইন্ডোটি স্বয়ংক্রিয়ভাবে বন্ধ হয়ে যাবে। আপনি SalesPilot AI ড্যাশবোর্ডে ফিরে যাচ্ছেন...'
     : (errorMessage || 'অনুগ্রহ করে এই উইন্ডোটি বন্ধ করে আবার চেষ্টা করুন।').replace(/[<>]/g, '');
@@ -534,7 +612,7 @@ export function renderMetaCallbackHtml(success: boolean, errorMessage?: string):
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>SalesPilot AI — Facebook OAuth</title>
+    <title>SalesPilot AI — ${channel === 'instagram' ? 'Instagram' : 'Facebook'} OAuth</title>
     <style>
       body { font-family: system-ui, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #F7F7F8; color: #111827; padding: 24px; text-align: center; }
       .card { background: #fff; border: 1px solid #E5E7EB; border-radius: 16px; padding: 28px; max-width: 420px; box-shadow: 0 8px 24px rgba(0,0,0,0.06); }
@@ -981,16 +1059,25 @@ export async function inspectPageWebhookSubscription(
 export async function bestEffortRevokePageSubscription(
   pageId: string,
   pageAccessToken: string
-): Promise<void> {
+): Promise<{ ok: boolean; error?: string }> {
   try {
-    await fetch(
+    const resp = await fetch(
       `${graphBaseUrl()}/${encodeURIComponent(pageId)}/subscribed_apps?access_token=${encodeURIComponent(
         pageAccessToken
       )}`,
       { method: 'DELETE' }
     );
+    const json = (await resp.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: MetaGraphErrorShape;
+    };
+    if (!resp.ok || json.success === false) {
+      return { ok: false, error: json.error?.message || `HTTP_${resp.status}` };
+    }
+    return { ok: true };
   } catch {
     // Non-fatal: local encrypted token is still deleted and connection marked Disconnected
+    return { ok: false, error: 'NETWORK_ERROR' };
   }
 }
 
@@ -1008,4 +1095,427 @@ export function evaluatePageTasks(tasks: string[]): {
     hasRequiredTasks: hasMessagingOrManage,
     missingTasks,
   };
+}
+
+// ---- Instagram Business Account Discovery, Persistence & Token Inspection ----
+
+function getPendingIgDiskPath(): string {
+  return path.resolve(process.cwd(), '.data', 'pending-instagram-oauth.json');
+}
+
+interface StoredPendingIgDiskFile {
+  [key: string]: {
+    bundle: Omit<PendingInstagramSelectionBundle, 'accounts'> & {
+      accounts: Array<
+        Omit<PendingInstagramAccountCandidate, 'accessToken'> & {
+          encryptedToken: EncryptedSecretPayload;
+        }
+      >;
+    };
+  };
+}
+
+function readPendingIgDisk(): StoredPendingIgDiskFile {
+  try {
+    const p = getPendingIgDiskPath();
+    if (fs.existsSync(p)) {
+      return JSON.parse(fs.readFileSync(p, 'utf8')) as StoredPendingIgDiskFile;
+    }
+  } catch {
+    // Non-fatal disk read error
+  }
+  return {};
+}
+
+function writePendingIgDisk(data: StoredPendingIgDiskFile): void {
+  try {
+    safeWriteFileAtomic(getPendingIgDiskPath(), JSON.stringify(data, null, 2));
+  } catch {
+    // Non-fatal disk write error
+  }
+}
+
+export async function savePendingInstagramSelectionWithPersistence(
+  bundle: Omit<PendingInstagramSelectionBundle, 'createdAt' | 'expiresAt'>,
+  ctx?: ServerFirestoreContext | null
+): Promise<void> {
+  const now = Date.now();
+  const expiresAt = now + SELECTION_TTL_MS;
+  const fullBundle: PendingInstagramSelectionBundle = {
+    ...bundle,
+    createdAt: now,
+    expiresAt,
+  };
+  pendingIgSelections.set(`${bundle.tenantId}:${bundle.uid}`, fullBundle);
+
+  const safeDocId = `ig_${sanitizeDocId(bundle.tenantId)}_${sanitizeDocId(bundle.uid)}`;
+  const diskKey = `${bundle.tenantId}:${bundle.uid}`;
+
+  try {
+    const encryptedAccounts = bundle.accounts.map((a) => ({
+      igUserId: a.igUserId,
+      igUsername: a.igUsername,
+      igName: a.igName,
+      igProfilePic: a.igProfilePic,
+      followersCount: a.followersCount,
+      linkedPageId: a.linkedPageId,
+      linkedPageName: a.linkedPageName,
+      encryptedToken: encryptSecret(a.accessToken),
+      grantedPermissions: a.grantedPermissions,
+      declinedPermissions: a.declinedPermissions,
+      hasMessagingPermission: a.hasMessagingPermission,
+    }));
+
+    const disk = readPendingIgDisk();
+    disk[diskKey] = {
+      bundle: {
+        uid: bundle.uid,
+        tenantId: bundle.tenantId,
+        grantedPermissions: bundle.grantedPermissions,
+        declinedPermissions: bundle.declinedPermissions,
+        missingPermissions: bundle.missingPermissions,
+        accounts: encryptedAccounts,
+        createdAt: now,
+        expiresAt,
+      },
+    };
+    writePendingIgDisk(disk);
+
+    const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+    if (adminCtx) {
+      await fsPatchDoc(adminCtx, `metaPendingOAuth/${safeDocId}`, {
+        uid: bundle.uid,
+        tenantId: bundle.tenantId,
+        channel: 'instagram',
+        grantedPermissions: bundle.grantedPermissions,
+        declinedPermissions: bundle.declinedPermissions,
+        missingPermissions: bundle.missingPermissions,
+        accounts: encryptedAccounts,
+        createdAt: fsTimestamp(new Date(now).toISOString()),
+        expiresAtMs: expiresAt,
+      });
+    }
+  } catch (err) {
+    console.error('Failed to persist pending Instagram OAuth selection bundle:', err);
+  }
+}
+
+export async function getPendingInstagramSelectionWithPersistence(
+  tenantId: string,
+  uid: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<PendingInstagramSelectionBundle | null> {
+  const key = `${tenantId}:${uid}`;
+  const now = Date.now();
+  const local = pendingIgSelections.get(key);
+  if (local && local.expiresAt > now) return local;
+  if (local) pendingIgSelections.delete(key);
+
+  const safeDocId = `ig_${sanitizeDocId(tenantId)}_${sanitizeDocId(uid)}`;
+
+  try {
+    const disk = readPendingIgDisk();
+    const entry = disk[key];
+    if (entry && entry.bundle.expiresAt > now) {
+      const b = entry.bundle;
+      const hydrated: PendingInstagramSelectionBundle = {
+        uid: b.uid,
+        tenantId: b.tenantId,
+        grantedPermissions: b.grantedPermissions,
+        declinedPermissions: b.declinedPermissions,
+        missingPermissions: b.missingPermissions,
+        accounts: b.accounts.map((a) => ({
+          igUserId: a.igUserId,
+          igUsername: a.igUsername,
+          igName: a.igName,
+          igProfilePic: a.igProfilePic,
+          followersCount: a.followersCount,
+          linkedPageId: a.linkedPageId,
+          linkedPageName: a.linkedPageName,
+          accessToken: decryptSecret(a.encryptedToken),
+          grantedPermissions: a.grantedPermissions,
+          declinedPermissions: a.declinedPermissions,
+          hasMessagingPermission: a.hasMessagingPermission,
+        })),
+        createdAt: b.createdAt,
+        expiresAt: b.expiresAt,
+      };
+      pendingIgSelections.set(key, hydrated);
+      return hydrated;
+    }
+  } catch {
+    // Fall through to Firestore
+  }
+
+  try {
+    const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+    if (adminCtx) {
+      const doc = await fsGetDoc(adminCtx, `metaPendingOAuth/${safeDocId}`);
+      if (doc && typeof doc.expiresAtMs === 'number' && doc.expiresAtMs > now) {
+        const raw = Array.isArray(doc.accounts)
+          ? (doc.accounts as Array<Record<string, unknown>>)
+          : [];
+        const hydrated: PendingInstagramSelectionBundle = {
+          uid: String(doc.uid || uid),
+          tenantId: String(doc.tenantId || tenantId),
+          grantedPermissions: Array.isArray(doc.grantedPermissions)
+            ? doc.grantedPermissions.map(String)
+            : [],
+          declinedPermissions: Array.isArray(doc.declinedPermissions)
+            ? doc.declinedPermissions.map(String)
+            : [],
+          missingPermissions: Array.isArray(doc.missingPermissions)
+            ? doc.missingPermissions.map(String)
+            : [],
+          accounts: raw.map((a) => {
+            const enc = a.encryptedToken as EncryptedSecretPayload;
+            return {
+              igUserId: String(a.igUserId || ''),
+              igUsername: String(a.igUsername || ''),
+              igName: String(a.igName || ''),
+              igProfilePic: String(a.igProfilePic || ''),
+              followersCount: Math.max(0, Number(a.followersCount) || 0),
+              linkedPageId: String(a.linkedPageId || ''),
+              linkedPageName: String(a.linkedPageName || ''),
+              accessToken: enc ? decryptSecret(enc) : '',
+              grantedPermissions: Array.isArray(a.grantedPermissions)
+                ? a.grantedPermissions.map(String)
+                : [],
+              declinedPermissions: Array.isArray(a.declinedPermissions)
+                ? a.declinedPermissions.map(String)
+                : [],
+              hasMessagingPermission: Boolean(a.hasMessagingPermission),
+            };
+          }),
+          createdAt: typeof doc.createdAt === 'number' ? doc.createdAt : now,
+          expiresAt: doc.expiresAtMs,
+        };
+        pendingIgSelections.set(key, hydrated);
+        return hydrated;
+      }
+    }
+  } catch (err) {
+    console.error('Failed to retrieve persisted pending Instagram OAuth selection:', err);
+  }
+
+  return null;
+}
+
+export async function clearPendingInstagramSelectionWithPersistence(
+  tenantId: string,
+  uid: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<void> {
+  const key = `${tenantId}:${uid}`;
+  pendingIgSelections.delete(key);
+  const safeDocId = `ig_${sanitizeDocId(tenantId)}_${sanitizeDocId(uid)}`;
+
+  try {
+    const disk = readPendingIgDisk();
+    if (disk[key]) {
+      delete disk[key];
+      writePendingIgDisk(disk);
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  try {
+    const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+    if (adminCtx) {
+      await fsDeleteDoc(adminCtx, `metaPendingOAuth/${safeDocId}`).catch(() => {});
+    }
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function fetchLinkedInstagramAccounts(
+  userAccessToken: string,
+  grantedPermissions: string[],
+  declinedPermissions: string[]
+): Promise<PendingInstagramAccountCandidate[]> {
+  const fields =
+    'id,name,access_token,instagram_business_account{id,username,name,profile_picture_url,followers_count}';
+  const url = `${graphBaseUrl()}/me/accounts?fields=${encodeURIComponent(
+    fields
+  )}&limit=100&access_token=${encodeURIComponent(userAccessToken)}`;
+  const resp = await fetch(url);
+  const data = (await resp.json()) as {
+    data?: Array<{
+      id?: string;
+      name?: string;
+      access_token?: string;
+      instagram_business_account?: {
+        id?: string;
+        username?: string;
+        name?: string;
+        profile_picture_url?: string;
+        followers_count?: number;
+      };
+    }>;
+    error?: MetaGraphErrorShape;
+  };
+  if (!resp.ok) {
+    const mapped = mapMetaErrorToBengali(
+      data.error,
+      'Instagram Business অ্যাকাউন্ট তালিকা লোড করা যায়নি।'
+    );
+    throw Object.assign(new Error(mapped.message), { metaStatus: mapped.status });
+  }
+
+  const hasMessagingPermission =
+    grantedPermissions.includes('instagram_basic') &&
+    grantedPermissions.includes('instagram_manage_messages');
+
+  const accounts: PendingInstagramAccountCandidate[] = [];
+  for (const row of data.data || []) {
+    const ig = row.instagram_business_account;
+    if (!ig?.id || !row.id || !row.access_token) continue;
+    const rawPic = ig.profile_picture_url || '';
+    const safePic = rawPic.startsWith('https://') ? rawPic : '';
+    accounts.push({
+      igUserId: String(ig.id).replace(/[^0-9a-zA-Z_-]/g, ''),
+      igUsername: String(ig.username || '').slice(0, 120),
+      igName: String(ig.name || ig.username || 'Instagram Business').slice(0, 160),
+      igProfilePic: safePic.slice(0, 800),
+      followersCount: Math.max(0, Number(ig.followers_count) || 0),
+      linkedPageId: String(row.id).replace(/[^0-9a-zA-Z_-]/g, ''),
+      linkedPageName: String(row.name || 'Facebook Page').slice(0, 160),
+      accessToken: row.access_token,
+      grantedPermissions,
+      declinedPermissions,
+      hasMessagingPermission,
+    });
+  }
+  return accounts;
+}
+
+export async function inspectInstagramAccountToken(
+  igUserId: string,
+  accessToken: string,
+  knownGrantedPermissions: string[]
+): Promise<TokenInspectionResult> {
+  const creds = getMetaAppCredentials();
+  const required = [...REQUIRED_INSTAGRAM_PERMISSIONS];
+  const baseMissing = required.filter((p) => !knownGrantedPermissions.includes(p));
+
+  if (creds) {
+    try {
+      const appAccessToken = `${creds.appId}|${creds.appSecret}`;
+      const dbgParams = new URLSearchParams({
+        input_token: accessToken,
+        access_token: appAccessToken,
+      });
+      const dbgResp = await fetch(`${graphBaseUrl()}/debug_token?${dbgParams.toString()}`);
+      const dbgJson = (await dbgResp.json()) as {
+        data?: {
+          is_valid?: boolean;
+          expires_at?: number;
+          data_access_expires_at?: number;
+          scopes?: string[];
+          error?: MetaGraphErrorShape;
+        };
+      };
+
+      if (dbgResp.ok && dbgJson.data) {
+        const d = dbgJson.data;
+        const scopes = Array.isArray(d.scopes) ? d.scopes : knownGrantedPermissions;
+        const missingScopes = required.filter((p) => !scopes.includes(p));
+        const tokenExpiresAt =
+          typeof d.expires_at === 'number' && d.expires_at > 0
+            ? new Date(d.expires_at * 1000).toISOString()
+            : d.expires_at === 0
+            ? 'never_reported'
+            : 'unknown';
+        const dataAccessExpiresAt =
+          typeof d.data_access_expires_at === 'number' && d.data_access_expires_at > 0
+            ? new Date(d.data_access_expires_at * 1000).toISOString()
+            : 'unknown';
+
+        if (!d.is_valid) {
+          const mapped = mapMetaErrorToBengali(d.error);
+          return {
+            valid: false,
+            connectionStatus: mapped.connectionStatus || 'Token Expired',
+            tokenExpiresAt,
+            dataAccessExpiresAt,
+            grantedPermissions: scopes,
+            message: mapped.message,
+          };
+        }
+
+        if (missingScopes.length > 0) {
+          return {
+            valid: true,
+            connectionStatus: 'Permission Missing',
+            tokenExpiresAt,
+            dataAccessExpiresAt,
+            grantedPermissions: scopes,
+            message: `Instagram পারমিশন অনুপস্থিত: ${missingScopes.join(', ')}`,
+          };
+        }
+
+        return {
+          valid: true,
+          connectionStatus: 'Connected',
+          tokenExpiresAt,
+          dataAccessExpiresAt,
+          grantedPermissions: scopes,
+          message: 'Instagram টোকেন ও পারমিশন সক্রিয় আছে।',
+        };
+      }
+    } catch {
+      // Fall through to lightweight /{igUserId} check
+    }
+  }
+
+  try {
+    const resp = await fetch(
+      `${graphBaseUrl()}/${encodeURIComponent(igUserId)}?fields=id,username,name&access_token=${encodeURIComponent(
+        accessToken
+      )}`
+    );
+    const json = (await resp.json()) as { id?: string; error?: MetaGraphErrorShape };
+    if (!resp.ok || !json.id) {
+      const mapped = mapMetaErrorToBengali(json.error);
+      return {
+        valid: false,
+        connectionStatus: mapped.connectionStatus || 'Reauthorization Required',
+        tokenExpiresAt: 'unknown',
+        dataAccessExpiresAt: 'unknown',
+        grantedPermissions: knownGrantedPermissions,
+        message: mapped.message,
+      };
+    }
+
+    if (baseMissing.length > 0) {
+      return {
+        valid: true,
+        connectionStatus: 'Permission Missing',
+        tokenExpiresAt: 'unknown',
+        dataAccessExpiresAt: 'unknown',
+        grantedPermissions: knownGrantedPermissions,
+        message: `Instagram পারমিশন অনুপস্থিত: ${baseMissing.join(', ')}`,
+      };
+    }
+
+    return {
+      valid: true,
+      connectionStatus: 'Connected',
+      tokenExpiresAt: 'unknown',
+      dataAccessExpiresAt: 'unknown',
+      grantedPermissions: knownGrantedPermissions,
+      message: 'Instagram অ্যাকাউন্ট টোকেন যাচাই সফল হয়েছে।',
+    };
+  } catch {
+    return {
+      valid: false,
+      connectionStatus: 'Reauthorization Required',
+      tokenExpiresAt: 'unknown',
+      dataAccessExpiresAt: 'unknown',
+      grantedPermissions: knownGrantedPermissions,
+      message: 'নেটওয়ার্ক সমস্যার কারণে Instagram টোকেন যাচাই করা যায়নি।',
+    };
+  }
 }

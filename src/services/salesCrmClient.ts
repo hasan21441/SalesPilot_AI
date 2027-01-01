@@ -270,19 +270,30 @@ export interface SocialCommerceIntelligence {
   generatedAt: string;
 }
 
+export interface ChannelMandatoryChecks {
+  oauthAuthorized: boolean;
+  tokenValid: boolean;
+  webhookVerified: boolean;
+  webhookSubscribed: boolean;
+  messagingPermissionAvailable: boolean;
+  salesAgentActive: boolean;
+}
+
 export interface ChannelIntegrationReadiness {
   platform: 'facebook_messenger' | 'instagram_business';
   configured: boolean;
   webhookVerifyConfigured: boolean;
   readyForOAuth: boolean;
   connectedAccountsCount?: number;
-  status: 'unconfigured' | 'ready_for_oauth' | 'connected';
+  status: 'unconfigured' | 'ready_for_oauth' | 'action_required' | 'connected';
   graphApiVersion: string;
   redirectUri: string;
   webhookPath: string;
   requiredPermissions: string[];
   missingEnvVars: string[];
   appReviewRequirements: string[];
+  checks?: ChannelMandatoryChecks;
+  lastCheckedAt?: string;
 }
 
 export function fetchSocialCommerceIntelligence(

@@ -39,6 +39,8 @@ import {
   type LiveMessengerConversation,
   type LiveMessengerMessage,
 } from '../services/messengerClient';
+import { fetchInstagramAccountsStatus } from '../services/metaService';
+import type { ConnectedInstagramAccount } from '../types/meta';
 import type { ChannelType, ChatMessage, ConversationThread } from '../types/saas';
 
 type InboxTab = 'all' | 'messages' | 'pending' | 'tickets' | 'comments';
@@ -113,6 +115,7 @@ export function ConversationsView() {
   // Live Firestore state (signed-in tenants only)
   const [liveConversations, setLiveConversations] = useState<LiveMessengerConversation[]>([]);
   const [liveMessagesMap, setLiveMessagesMap] = useState<Record<string, LiveMessengerMessage[]>>({});
+  const [instagramAccounts, setInstagramAccounts] = useState<ConnectedInstagramAccount[]>([]);
   const [loadingLive, setLoadingLive] = useState(false);
   const [liveError, setLiveError] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -148,11 +151,15 @@ export function ConversationsView() {
   }, [user, isCloudSynced]);
 
   useEffect(() => {
-    if (isLiveMode) {
+    if (isLiveMode && user) {
       void refreshLiveConversations();
+      void fetchInstagramAccountsStatus(user)
+        .then((res) => setInstagramAccounts(res.accounts || []))
+        .catch(() => setInstagramAccounts([]));
     } else {
       setLiveConversations([]);
       setLiveMessagesMap({});
+      setInstagramAccounts([]);
       setSelectedId(conversations[0]?.id || '');
     }
   }, [isLiveMode, user?.uid, refreshLiveConversations]);
@@ -201,8 +208,11 @@ export function ConversationsView() {
     for (const p of facebookPages) {
       if (p.pageId && p.pageName) map.set(p.pageId, p.pageName);
     }
+    for (const ig of instagramAccounts) {
+      if (ig.igUserId) map.set(ig.igUserId, `@${ig.username || ig.name || 'Instagram'}`);
+    }
     return map;
-  }, [facebookPages]);
+  }, [facebookPages, instagramAccounts]);
 
   const availablePages = useMemo(() => {
     const map = new Map<string, string>();
@@ -211,13 +221,19 @@ export function ConversationsView() {
         map.set(p.pageId, p.pageName || `Facebook Page (${p.pageId.slice(-6)})`);
       }
     }
+    for (const ig of instagramAccounts) {
+      if (ig.igUserId && ig.connectionStatus !== 'Disconnected') {
+        map.set(ig.igUserId, `IG: @${ig.username || ig.name || ig.igUserId.slice(-6)}`);
+      }
+    }
     for (const c of liveConversations) {
       if (c.pageId && !map.has(c.pageId)) {
-        map.set(c.pageId, pageMap.get(c.pageId) || `Facebook Page (${c.pageId.slice(-6)})`);
+        const prefix = c.channel === 'instagram' ? 'Instagram' : 'Facebook Page';
+        map.set(c.pageId, pageMap.get(c.pageId) || `${prefix} (${c.pageId.slice(-6)})`);
       }
     }
     return Array.from(map.entries()).map(([pageId, pageName]) => ({ pageId, pageName }));
-  }, [facebookPages, liveConversations, pageMap]);
+  }, [facebookPages, instagramAccounts, liveConversations, pageMap]);
 
   const effectiveConversations: EnrichedThread[] = useMemo(() => {
     if (!isLiveMode) {
@@ -231,17 +247,23 @@ export function ConversationsView() {
       const countdown = formatTakeoverCountdown(c.humanTakeoverUntil, nowMs);
       const isTakeover = Boolean(countdown);
       const isPaused = !c.aiEnabled || isTakeover;
+      const isIg = c.channel === 'instagram';
       const resolvedPageName =
-        pageMap.get(c.pageId) || (c.pageId ? `Facebook Page (${c.pageId.slice(-6)})` : 'Facebook Page');
+        pageMap.get(c.pageId) ||
+        (c.pageId
+          ? `${isIg ? 'Instagram' : 'Facebook Page'} (${c.pageId.slice(-6)})`
+          : isIg
+            ? 'Instagram'
+            : 'Facebook Page');
       return {
         id: c.conversationId,
         tenantId: c.tenantId,
         customerName: c.customerName,
         avatarInitials: getInitials(c.customerName),
-        avatarColor: 'bg-[#1877F2]',
+        avatarColor: isIg ? 'bg-[#C13584]' : 'bg-[#1877F2]',
         phone: c.phone || 'এখনো পাওয়া যায়নি',
         address: c.address || 'এখনো পাওয়া যায়নি',
-        channel: 'facebook' as ChannelType,
+        channel: (isIg ? 'instagram' : 'facebook') as ChannelType,
         pageName: resolvedPageName,
         lastMessage: c.lastMessageText || 'কোনো মেসেজ নেই',
         timeLabel: formatTimeBn(c.lastMessageAt),
@@ -438,10 +460,18 @@ export function ConversationsView() {
         )
       );
       setReplyDraft('');
-      showToast('মেসেজ Messenger-এ পাঠানো হয়েছে — ৩০ মিনিটের Human Takeover চালু হয়েছে।');
+      showToast(
+        activeThread.channel === 'instagram'
+          ? 'মেসেজ Instagram DM-এ পাঠানো হয়েছে — ৩০ মিনিটের Human Takeover চালু হয়েছে।'
+          : 'মেসেজ Messenger-এ পাঠানো হয়েছে — ৩০ মিনিটের Human Takeover চালু হয়েছে।'
+      );
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : 'Facebook Messenger-এ মেসেজ পাঠানো যায়নি।',
+        err instanceof Error
+          ? err.message
+          : activeThread.channel === 'instagram'
+            ? 'Instagram DM-এ মেসেজ পাঠানো যায়নি।'
+            : 'Facebook Messenger-এ মেসেজ পাঠানো যায়নি।',
         'warning'
       );
     } finally {
@@ -776,7 +806,12 @@ export function ConversationsView() {
                     </div>
                     <div className="text-[11px] text-gray-500 truncate flex items-center gap-1.5">
                       <span>
-                        {activeThread.pageName} · {isLiveMode ? 'লাইভ Messenger' : 'স্থানীয় প্রিভিউ'}
+                        {activeThread.pageName} ·{' '}
+                        {isLiveMode
+                          ? activeThread.channel === 'instagram'
+                            ? 'লাইভ Instagram DM'
+                            : 'লাইভ Messenger'
+                          : 'স্থানীয় প্রিভিউ'}
                       </span>
                       {activeCountdown && (
                         <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold tabular-nums">

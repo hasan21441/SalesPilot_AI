@@ -26,10 +26,28 @@ import {
   type LeadSource,
   type LeadStatus,
 } from './salesCrmService.ts';
-import { getInstagramIntegrationReadiness } from './instagramService.ts';
-import { getMetaConfigStatus } from './metaOAuth.ts';
-import { listSafePagesForTenant } from './metaTokenVault.ts';
-import { getPlatformCredential } from './platformSecretsVault.ts';
+import {
+  buildFacebookMessengerReadiness,
+  getInstagramIntegrationReadiness,
+} from './instagramService.ts';
+import {
+  listSafeInstagramAccountsForTenantWithFirestore,
+  getDecryptedInstagramTokenWithFirestore,
+} from './instagramVault.ts';
+import {
+  getMetaConfigStatus,
+  inspectPageWebhookSubscription,
+} from './metaOAuth.ts';
+import {
+  getDecryptedPageTokenWithFirestore,
+  listSafePagesForTenant,
+} from './metaTokenVault.ts';
+import {
+  getPlatformCredential,
+  hydratePlatformSecretsFromFirestore,
+} from './platformSecretsVault.ts';
+import { isGroqConfigured } from './aiProvider.ts';
+import { getPlatformSystemSettings } from './systemSettings.ts';
 
 /**
  * Tenant-authenticated REST API routes for the Autonomous AI Sales Agent:
@@ -359,53 +377,157 @@ export function registerSalesCrmRoutes(app: Express): void {
     }
   });
 
-  // ---- Honest Official Meta Messenger & Instagram Readiness Status ----
+  // ---- Honest Official Meta Messenger & Instagram Readiness Status (6 Separate Checks) ----
   app.get('/api/meta/channels-status', async (req: Request, res: Response) => {
     const auth = await authenticateTenant(req, res);
     if (!auth) return;
     try {
+      await hydratePlatformSecretsFromFirestore(auth.ctx).catch(() => false);
       const metaCfg = getMetaConfigStatus();
       const verifyConfigured = Boolean(getPlatformCredential('META_VERIFY_TOKEN'));
-      const vaultConnectedCount = listSafePagesForTenant(auth.tenantId).filter(
-        (p) => p.connectionStatus === 'Connected'
-      ).length;
+      const appSecretConfigured = Boolean(getPlatformCredential('META_APP_SECRET'));
+      const webhookVerified = Boolean(verifyConfigured && appSecretConfigured);
+      const groqReady = isGroqConfigured();
+      const sysSettings = await getPlatformSystemSettings(auth.ctx).catch(() => null);
+      const globalSalesAgentReady =
+        groqReady && (!sysSettings || (sysSettings.globalAIEnabled && sysSettings.salesAgentEnabled && !sysSettings.maintenanceMode));
+
+      // ---- 1. Facebook Messenger Real Checks ----
+      const vaultFbPages = listSafePagesForTenant(auth.tenantId).filter(
+        (p) => p.connectionStatus !== 'Disconnected'
+      );
       const fsPages = await fsListCollection(
         auth.ctx,
         `tenants/${auth.tenantId}/facebookPages`,
         25
       ).catch(() => []);
-      const fsConnectedCount = fsPages.filter(
-        (p) => String(p.connectionStatus || '') === 'Connected'
-      ).length;
-      const hasConnectedFacebookPage = vaultConnectedCount > 0 || fsConnectedCount > 0;
-      const instagram = getInstagramIntegrationReadiness(0);
+
+      const fbById = new Map<
+        string,
+        {
+          pageId: string;
+          connectionStatus: string;
+          grantedPermissions: string[];
+          aiAgentEnabled: boolean;
+        }
+      >();
+      for (const p of fsPages) {
+        const pid = String(p.pageId || p.__id || '').trim();
+        const st = String(p.connectionStatus || '');
+        if (pid && st !== 'Disconnected') {
+          fbById.set(pid, {
+            pageId: pid,
+            connectionStatus: st,
+            grantedPermissions: Array.isArray(p.grantedPermissions)
+              ? p.grantedPermissions.map(String)
+              : [],
+            aiAgentEnabled: st === 'Connected' ? p.aiAgentEnabled !== false : Boolean(p.aiAgentEnabled),
+          });
+        }
+      }
+      for (const vp of vaultFbPages) {
+        fbById.set(vp.pageId, {
+          pageId: vp.pageId,
+          connectionStatus: vp.connectionStatus,
+          grantedPermissions: vp.grantedPermissions,
+          aiAgentEnabled: vp.aiAgentEnabled,
+        });
+      }
+
+      const activeFbPages = Array.from(fbById.values());
+      const fbOauthAuthorized = activeFbPages.length > 0;
+      const fbValidPages = activeFbPages.filter((p) => p.connectionStatus === 'Connected');
+      const fbTokenValid = fbValidPages.length > 0;
+      const fbMessagingPerm = fbValidPages.some(
+        (p) => p.grantedPermissions.includes('pages_messaging')
+      );
+
+      let fbWebhookSubscribed = false;
+      for (const page of fbValidPages.slice(0, 5)) {
+        const token = await getDecryptedPageTokenWithFirestore(
+          auth.tenantId,
+          page.pageId,
+          auth.ctx
+        ).catch(() => null);
+        if (!token) continue;
+        const sub = await inspectPageWebhookSubscription(page.pageId, token).catch(() => null);
+        if (sub?.ok && sub.subscribed) {
+          fbWebhookSubscribed = true;
+          break;
+        }
+      }
+
+      const fbSalesAgentActive =
+        globalSalesAgentReady && fbValidPages.some((p) => p.aiAgentEnabled);
+
+      const messenger = buildFacebookMessengerReadiness({
+        missingEnvVars: [
+          ...metaCfg.missingEnvVars,
+          ...(verifyConfigured ? [] : ['META_VERIFY_TOKEN']),
+        ],
+        requiredPermissions: metaCfg.requiredPermissions,
+        oauthAuthorized: fbOauthAuthorized,
+        tokenValid: fbTokenValid,
+        webhookVerified,
+        webhookSubscribed: fbWebhookSubscribed,
+        messagingPermissionAvailable: fbMessagingPerm,
+        salesAgentActive: fbSalesAgentActive,
+        connectedAccountsCount: fbValidPages.length,
+      });
+
+      // ---- 2. Instagram Business Messaging Real Checks ----
+      const igAccounts = (
+        await listSafeInstagramAccountsForTenantWithFirestore(auth.tenantId, auth.ctx).catch(() => [])
+      ).filter((a) => a.connectionStatus !== 'Disconnected');
+
+      const igOauthAuthorized = igAccounts.length > 0;
+      const igValidAccounts = igAccounts.filter((a) => a.connectionStatus === 'Connected');
+      const igTokenValid = igValidAccounts.length > 0;
+      const igMessagingPerm = igValidAccounts.some(
+        (a) =>
+          a.grantedPermissions.includes('instagram_basic') &&
+          a.grantedPermissions.includes('instagram_manage_messages')
+      );
+
+      let igWebhookSubscribed = false;
+      for (const acct of igValidAccounts.slice(0, 5)) {
+        if (acct.webhookSubscribed) {
+          igWebhookSubscribed = true;
+          break;
+        }
+        const token = await getDecryptedInstagramTokenWithFirestore(
+          auth.tenantId,
+          acct.igUserId,
+          auth.ctx
+        ).catch(() => null);
+        if (token && acct.linkedPageId) {
+          const sub = await inspectPageWebhookSubscription(acct.linkedPageId, token).catch(
+            () => null
+          );
+          if (sub?.ok && sub.subscribed) {
+            igWebhookSubscribed = true;
+            break;
+          }
+        }
+      }
+
+      const igSalesAgentActive =
+        globalSalesAgentReady && igValidAccounts.some((a) => a.aiAgentEnabled);
+
+      const instagram = getInstagramIntegrationReadiness({
+        connectedInstagramCount: igValidAccounts.length,
+        oauthAuthorized: igOauthAuthorized,
+        tokenValid: igTokenValid,
+        webhookVerified,
+        webhookSubscribed: igWebhookSubscribed,
+        messagingPermissionAvailable: igMessagingPerm,
+        salesAgentActive: igSalesAgentActive,
+      });
+
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
-        messenger: {
-          platform: 'facebook_messenger',
-          configured: metaCfg.configured,
-          webhookVerifyConfigured: verifyConfigured,
-          readyForOAuth: metaCfg.readyToConnect,
-          status: hasConnectedFacebookPage
-            ? 'connected'
-            : metaCfg.readyToConnect
-            ? 'ready_for_oauth'
-            : 'unconfigured',
-          graphApiVersion: metaCfg.graphApiVersion,
-          redirectUri: metaCfg.redirectUri,
-          webhookPath: '/api/webhooks/messenger',
-          requiredPermissions: metaCfg.requiredPermissions,
-          missingEnvVars: [
-            ...metaCfg.missingEnvVars,
-            ...(verifyConfigured ? [] : ['META_VERIFY_TOKEN']),
-          ],
-          appReviewRequirements: [
-            'Facebook Page must be linked and authorized via official Meta OAuth.',
-            'Meta App Review approval is required for pages_messaging in Live Mode.',
-            'Webhook subscription must verify hub.verify_token and X-Hub-Signature-256.',
-          ],
-        },
+        messenger,
         instagram,
       });
     } catch {
