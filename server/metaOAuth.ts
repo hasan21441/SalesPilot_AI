@@ -789,38 +789,63 @@ export async function fetchManagedFacebookPages(
   const url = `${graphBaseUrl()}/me/accounts?fields=${encodeURIComponent(fields)}&limit=100&access_token=${encodeURIComponent(
     userAccessToken
   )}`;
-  const resp = await fetch(url);
-  const data = (await resp.json()) as {
-    data?: Array<{
-      id?: string;
-      name?: string;
-      category?: string;
-      tasks?: string[];
-      access_token?: string;
-      picture?: { data?: { url?: string } };
-    }>;
-    error?: MetaGraphErrorShape;
-  };
-  if (!resp.ok) {
-    const mapped = mapMetaErrorToBengali(data.error, 'Facebook পেজ তালিকা লোড করা যায়নি।');
-    throw Object.assign(new Error(mapped.message), { metaStatus: mapped.status });
-  }
-
   const pages: PendingMetaPageCandidate[] = [];
-  for (const row of data.data || []) {
-    if (!row.id || !row.name || !row.access_token) continue;
-    const rawPicture = row.picture?.data?.url || '';
-    const safePicture = rawPicture.startsWith('https://') ? rawPicture : '';
-    pages.push({
-      pageId: String(row.id).replace(/[^0-9a-zA-Z_-]/g, ''),
-      pageName: String(row.name).slice(0, 160),
-      pagePicture: safePicture.slice(0, 800),
-      pageCategory: String(row.category || 'Facebook Page').slice(0, 120),
-      pageTasks: Array.isArray(row.tasks) ? row.tasks.map((t) => String(t).slice(0, 60)) : [],
-      accessToken: row.access_token,
-      grantedPermissions,
-      declinedPermissions,
-    });
+  const seenIds = new Set<string>();
+  let nextUrl: string | null = url;
+
+  for (let pageBatch = 0; pageBatch < 5 && nextUrl; pageBatch++) {
+    const resp = await fetch(nextUrl);
+    const data = (await resp.json()) as {
+      data?: Array<{
+        id?: string;
+        name?: string;
+        category?: string;
+        tasks?: string[];
+        access_token?: string;
+        picture?: { data?: { url?: string } };
+      }>;
+      paging?: { next?: string };
+      error?: MetaGraphErrorShape;
+    };
+    if (!resp.ok) {
+      if (pageBatch === 0) {
+        const mapped = mapMetaErrorToBengali(data.error, 'Facebook পেজ তালিকা লোড করা যায়নি।');
+        throw Object.assign(new Error(mapped.message), { metaStatus: mapped.status });
+      }
+      break;
+    }
+
+    for (const row of data.data || []) {
+      if (!row.id || !row.name || !row.access_token) continue;
+      const safeId = String(row.id).replace(/[^0-9a-zA-Z_-]/g, '');
+      if (!safeId || seenIds.has(safeId)) continue;
+      seenIds.add(safeId);
+      const rawPicture = row.picture?.data?.url || '';
+      const safePicture = rawPicture.startsWith('https://') ? rawPicture : '';
+      pages.push({
+        pageId: safeId,
+        pageName: String(row.name).slice(0, 160),
+        pagePicture: safePicture.slice(0, 800),
+        pageCategory: String(row.category || 'Facebook Page').slice(0, 120),
+        pageTasks: Array.isArray(row.tasks) ? row.tasks.map((t) => String(t).slice(0, 60)) : [],
+        accessToken: row.access_token,
+        grantedPermissions,
+        declinedPermissions,
+      });
+    }
+
+    const candidateNext = typeof data.paging?.next === 'string' ? data.paging.next : '';
+    try {
+      const parsedNext = candidateNext ? new URL(candidateNext) : null;
+      nextUrl =
+        parsedNext &&
+        parsedNext.protocol === 'https:' &&
+        parsedNext.hostname === 'graph.facebook.com'
+          ? parsedNext.toString()
+          : null;
+    } catch {
+      nextUrl = null;
+    }
   }
   return pages;
 }

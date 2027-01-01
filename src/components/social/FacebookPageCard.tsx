@@ -5,11 +5,9 @@ import {
   CheckCircle2,
   Copy,
   RefreshCw,
-  ShieldCheck,
   Sliders,
   Sparkles,
   Unlink,
-  Webhook,
   XCircle,
 } from 'lucide-react';
 import { ToggleSwitch } from '../ToggleSwitch';
@@ -24,7 +22,6 @@ interface FacebookPageCardProps {
   page: ConnectedFacebookPage;
   stats?: LivePageConversationStats;
   webhookStatus?: PageWebhookStatus;
-  lastSyncedAt: string;
   bn: boolean;
   validating: boolean;
   togglingAI: boolean;
@@ -76,8 +73,7 @@ const STATUS_DISPLAY: Record<
 };
 
 function formatDateTime(iso: string, bn: boolean): string {
-  if (!iso || iso === 'unknown') return bn ? 'উল্লেখ নেই' : 'Unknown';
-  if (iso === 'never_reported') return bn ? 'Meta মেয়াদ দেয়নি' : 'Not reported';
+  if (!iso || iso === 'unknown') return '—';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '—';
   return d.toLocaleDateString(bn ? 'bn-BD' : 'en-US', {
@@ -85,18 +81,6 @@ function formatDateTime(iso: string, bn: boolean): string {
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
-  });
-}
-
-function formatDateOnly(iso: string, bn: boolean): string {
-  if (!iso || iso === 'unknown') return bn ? 'অজানা' : 'Unknown';
-  if (iso === 'never_reported') return bn ? 'Meta মেয়াদ দেয়নি' : 'Not reported';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleDateString(bn ? 'bn-BD' : 'en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
   });
 }
 
@@ -128,7 +112,6 @@ export function FacebookPageCard({
   page,
   stats,
   webhookStatus,
-  lastSyncedAt,
   bn,
   validating,
   togglingAI,
@@ -148,7 +131,12 @@ export function FacebookPageCard({
   const isDisconnected = page.connectionStatus === 'Disconnected';
   const isConnected = page.connectionStatus === 'Connected';
   const needsAttention = !isConnected && !isDisconnected;
-  const webhookSubscribed = Boolean(webhookStatus?.subscribed);
+  const serverTokenMissing = Boolean(
+    isConnected && webhookStatus && !webhookStatus.subscribed && webhookStatus.error === 'PAGE_TOKEN_MISSING'
+  );
+  const webhookNeedsEnable = Boolean(
+    isConnected && webhookStatus && !webhookStatus.subscribed && webhookStatus.error !== 'PAGE_TOKEN_MISSING'
+  );
 
   const handleCopy = () => {
     onCopyPageId(page.pageId);
@@ -158,7 +146,7 @@ export function FacebookPageCard({
 
   return (
     <article className="bg-white dark:bg-[#171A21] rounded-2xl border border-gray-200/90 dark:border-gray-800 hover:border-gray-300 dark:hover:border-gray-700 transition-colors p-5 flex flex-col justify-between gap-4">
-      {/* Header: Avatar, Name, Category, Copyable ID, Honest Status */}
+      {/* Header: Avatar, Name, Category, Copyable ID, Status */}
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-start gap-3.5 min-w-0">
           <FacebookAvatar picture={page.pagePicture} name={page.pageName} />
@@ -196,8 +184,8 @@ export function FacebookPageCard({
         </span>
       </div>
 
-      {/* Real-time Metrics Strip (flat hairline dividers, zero nested boxes) */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3.5 border-t border-gray-100 dark:border-gray-800">
+      {/* Compact Metrics Strip */}
+      <div className="grid grid-cols-3 gap-3 pt-3.5 border-t border-gray-100 dark:border-gray-800">
         <div>
           <div className="text-[11px] text-gray-500 dark:text-gray-400">
             {bn ? 'মোট চ্যাট' : 'Conversations'}
@@ -228,81 +216,15 @@ export function FacebookPageCard({
             {stats?.lastActivityAt ? formatDateTime(stats.lastActivityAt, bn) : '—'}
           </div>
         </div>
-        <div>
-          <div className="text-[11px] text-gray-500 dark:text-gray-400">
-            {bn ? 'শেষ সিঙ্ক' : 'Last Sync'}
-          </div>
-          <div className="text-xs font-semibold text-gray-800 dark:text-gray-200 tabular-nums mt-1 truncate">
-            {lastSyncedAt ? formatDateTime(lastSyncedAt, bn) : '—'}
-          </div>
-        </div>
       </div>
 
-      {/* Health Rows (hairline-divided, clean unboxed metadata) */}
+      {/* AI Auto-Reply Toggle & Only Actionable Notice */}
       <div className="divide-y divide-gray-100 dark:divide-gray-800 border-t border-gray-100 dark:border-gray-800 text-xs">
-        <div className="py-2.5 flex items-center justify-between gap-2">
-          <span className="text-gray-500 dark:text-gray-400 inline-flex items-center gap-1.5">
-            <ShieldCheck size={13} className="text-gray-400" />
-            {bn ? 'টোকেন স্বাস্থ্য' : 'Token Verification'}
-          </span>
-          <span className="text-right font-medium text-gray-800 dark:text-gray-200 tabular-nums">
-            {formatDateOnly(page.tokenExpiresAt, bn)}
-            {page.lastTokenValidationAt ? (
-              <span className="text-gray-400 dark:text-gray-500 font-normal">
-                {' '}
-                · {bn ? 'যাচাই:' : 'Checked:'} {formatDateOnly(page.lastTokenValidationAt, bn)}
-              </span>
-            ) : null}
-          </span>
-        </div>
-
-        <div className="py-2.5 flex items-center justify-between gap-2">
-          <span className="text-gray-500 dark:text-gray-400 inline-flex items-center gap-1.5">
-            <Webhook size={13} className="text-gray-400" />
-            {bn ? 'Webhook স্ট্যাটাস' : 'Webhook Status'}
-          </span>
-          {isDisconnected ? (
-            <span className="text-gray-400 font-medium">{bn ? 'বিচ্ছিন্ন' : 'Not Connected'}</span>
-          ) : !webhookStatus ? (
-            <span className="text-gray-400 font-medium">{bn ? 'যাচাই হচ্ছে...' : 'Checking...'}</span>
-          ) : webhookSubscribed ? (
-            <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
-              <CheckCircle2 size={13} />
-              {bn ? 'সক্রিয়' : 'Active'}
-              {webhookStatus.fields.length > 0 && (
-                <span className="text-[11px] font-mono font-normal text-gray-400 dark:text-gray-500 ml-1 hidden sm:inline">
-                  ({webhookStatus.fields.slice(0, 2).join(', ')})
-                </span>
-              )}
-            </span>
-          ) : (
-            <div className="inline-flex items-center gap-2">
-              <span className="text-amber-700 dark:text-amber-400 font-semibold">
-                {bn ? 'সক্রিয় নয়' : 'Webhook Not Active'}
-              </span>
-              <button
-                type="button"
-                disabled={subscribingWebhook}
-                onClick={() => onSubscribeWebhook(page)}
-                className="text-xs font-semibold text-[#D9571A] hover:underline disabled:opacity-60 whitespace-nowrap"
-              >
-                {subscribingWebhook
-                  ? bn
-                    ? 'চালু হচ্ছে...'
-                    : 'Enabling...'
-                  : bn
-                  ? 'চালু করুন'
-                  : 'Enable Webhook'}
-              </button>
-            </div>
-          )}
-        </div>
-
         <div className="py-2.5 flex items-center justify-between gap-2">
           <span className="text-gray-700 dark:text-gray-200 font-medium inline-flex items-center gap-1.5">
             <Sparkles
               size={13}
-              className={!isDisconnected && page.aiAgentEnabled ? 'text-emerald-600' : 'text-gray-400'}
+              className={isConnected && page.aiAgentEnabled ? 'text-emerald-600' : 'text-gray-400'}
             />
             {bn ? 'AI Sales Agent (অটো-রিপ্লাই)' : 'AI Sales Agent Auto-Reply'}
           </span>
@@ -332,6 +254,46 @@ export function FacebookPageCard({
             />
           </div>
         </div>
+
+        {serverTokenMissing && (
+          <div className="py-2.5 flex items-center justify-between gap-2 text-amber-700 dark:text-amber-400">
+            <span className="font-medium">
+              {bn
+                ? 'মেসেজ অটো-রিপ্লাইয়ের জন্য পেজটি পুনরায় সংযোগ দিন'
+                : 'Reconnect this page to sync messaging access'}
+            </span>
+            <button
+              type="button"
+              disabled={connectingOAuth}
+              onClick={onReconnect}
+              className="font-semibold text-[#1877F2] hover:underline whitespace-nowrap shrink-0"
+            >
+              {bn ? 'পুনরায় সংযোগ' : 'Reconnect'}
+            </button>
+          </div>
+        )}
+
+        {webhookNeedsEnable && (
+          <div className="py-2.5 flex items-center justify-between gap-2 text-amber-700 dark:text-amber-400">
+            <span className="font-medium">
+              {bn ? 'স্বয়ংক্রিয় মেসেজ গ্রহণ চালু নেই' : 'Auto-messaging is inactive'}
+            </span>
+            <button
+              type="button"
+              disabled={subscribingWebhook}
+              onClick={() => onSubscribeWebhook(page)}
+              className="font-semibold text-[#D9571A] hover:underline disabled:opacity-60 whitespace-nowrap shrink-0"
+            >
+              {subscribingWebhook
+                ? bn
+                  ? 'চালু হচ্ছে...'
+                  : 'Enabling...'
+                : bn
+                ? 'চালু করুন'
+                : 'Enable'}
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Action Footer */}
@@ -355,27 +317,19 @@ export function FacebookPageCard({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-[#11141B] hover:bg-gray-50 dark:hover:bg-gray-800 font-semibold text-gray-700 dark:text-gray-200 disabled:opacity-60 whitespace-nowrap"
             >
               <RefreshCw size={12} className={validating ? 'animate-spin' : ''} />
-              {bn ? 'টোকেন যাচাই' : 'Verify Token'}
+              {bn ? 'রিফ্রেশ' : 'Refresh'}
             </button>
           )}
-          <button
-            type="button"
-            disabled={connectingOAuth}
-            onClick={onReconnect}
-            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold disabled:opacity-60 whitespace-nowrap ${
-              needsAttention || isDisconnected
-                ? 'bg-[#1877F2] hover:bg-[#1465D0] text-white'
-                : 'border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/40 hover:bg-blue-100/70 text-[#1877F2] dark:text-blue-400'
-            }`}
-          >
-            {isDisconnected
-              ? bn
-                ? 'পুনরায় সংযোগ দিন'
-                : 'Reconnect'
-              : bn
-              ? 'রি-অথ'
-              : 'Reconnect'}
-          </button>
+          {(needsAttention || isDisconnected) && (
+            <button
+              type="button"
+              disabled={connectingOAuth}
+              onClick={onReconnect}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-semibold bg-[#1877F2] hover:bg-[#1465D0] text-white disabled:opacity-60 whitespace-nowrap"
+            >
+              {bn ? 'পুনরায় সংযোগ দিন' : 'Reconnect'}
+            </button>
+          )}
         </div>
 
         {!isDisconnected && (

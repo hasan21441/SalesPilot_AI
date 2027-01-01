@@ -92,6 +92,7 @@ export async function connectSelectedMetaPages(
   ok: boolean;
   connected: ConnectedFacebookPage[];
   errors: Array<{ pageId: string; error: string }>;
+  warnings?: Array<{ pageId: string; code: string; message: string }>;
 }> {
   const resp = await fetchWithFirebaseAuth(
     '/api/meta/pages/connect',
@@ -107,6 +108,7 @@ export async function connectSelectedMetaPages(
     ok?: boolean;
     connected?: ConnectedFacebookPage[];
     errors?: Array<{ pageId: string; error: string }>;
+    warnings?: Array<{ pageId: string; code: string; message: string }>;
     error?: string;
   };
   if (!resp.ok && (!data.connected || data.connected.length === 0)) {
@@ -116,6 +118,7 @@ export async function connectSelectedMetaPages(
     ok: Boolean(data.ok),
     connected: Array.isArray(data.connected) ? data.connected : [],
     errors: Array.isArray(data.errors) ? data.errors : [],
+    warnings: Array.isArray(data.warnings) ? data.warnings : [],
   };
 }
 
@@ -149,7 +152,12 @@ export async function fetchMetaPagesStatusFromServer(
 export async function validateMetaPageToken(
   user: User,
   pageId: string
-): Promise<{ ok: boolean; message: string; page: ConnectedFacebookPage | null }> {
+): Promise<{
+  ok: boolean;
+  message: string;
+  page: ConnectedFacebookPage | null;
+  webhookStatus?: PageWebhookStatus | null;
+}> {
   const resp = await fetchWithFirebaseAuth(
     '/api/meta/pages/validate-token',
     {
@@ -164,6 +172,7 @@ export async function validateMetaPageToken(
     ok?: boolean;
     message?: string;
     page?: ConnectedFacebookPage | null;
+    webhookStatus?: PageWebhookStatus | null;
     error?: string;
   };
   if (!resp.ok && !data.page) {
@@ -173,6 +182,7 @@ export async function validateMetaPageToken(
     ok: Boolean(data.ok),
     message: data.message || data.error || '',
     page: data.page || null,
+    webhookStatus: data.webhookStatus || null,
   };
 }
 

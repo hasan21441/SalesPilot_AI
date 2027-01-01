@@ -3,14 +3,9 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
-  Clock,
-  Copy,
-  ExternalLink,
-  KeyRound,
   Lock,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sparkles,
   Trash2,
   Unlink,
@@ -19,8 +14,6 @@ import {
 } from 'lucide-react';
 import { ChannelGlyph } from '../components/ChannelGlyph';
 import { ToggleSwitch } from '../components/ToggleSwitch';
-import { AppLink } from '../components/AppLink';
-import { MetaChannelReadinessPanel } from '../components/social/MetaChannelReadinessPanel';
 import { FacebookPageCard } from '../components/social/FacebookPageCard';
 import { PageAISettingsModal } from '../components/social/PageAISettingsModal';
 import { useApp } from '../context/AppContext';
@@ -64,7 +57,7 @@ import type {
   PageWebhookStatus,
 } from '../types/meta';
 
-type PageFilterKey = 'all' | 'connected' | 'attention' | 'disconnected';
+type PageFilterKey = 'active' | 'attention' | 'disconnected';
 
 const STATUS_DISPLAY: Record<
   FacebookConnectionStatus,
@@ -140,27 +133,6 @@ function CandidateAvatar({
   );
 }
 
-function formatDateBn(iso: string, bn: boolean): string {
-  if (!iso || iso === 'unknown') return bn ? 'অজানা' : 'Unknown';
-  if (iso === 'never_reported') return bn ? 'Meta মেয়াদ দেয়নি' : 'Not reported';
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return '—';
-  return parsed.toLocaleDateString(bn ? 'bn-BD' : 'en-US', {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
-}
-
-function formatSyncTime(iso: string, bn: boolean): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleTimeString(bn ? 'bn-BD' : 'en-US', {
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
 
 function isTrustedOAuthOrigin(origin: string): boolean {
   return origin === window.location.origin;
@@ -190,12 +162,10 @@ export function PagesView() {
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [metaConfig, setMetaConfig] = useState<MetaConfigStatus | null>(null);
   const [connectedPages, setConnectedPages] = useState<ConnectedFacebookPage[]>([]);
-  const [lastSyncedAt, setLastSyncedAt] = useState<string>('');
-  const [realtimeLive, setRealtimeLive] = useState(false);
 
   // Search & filter state
   const [searchQuery, setSearchQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<PageFilterKey>('all');
+  const [statusFilter, setStatusFilter] = useState<PageFilterKey>('active');
 
   // OAuth popup & selection state
   const [connectingOAuth, setConnectingOAuth] = useState(false);
@@ -212,7 +182,6 @@ export function PagesView() {
   const [channelInfoModal, setChannelInfoModal] = useState<'whatsapp' | null>(null);
   const [pageStatsMap, setPageStatsMap] = useState<Record<string, LivePageConversationStats>>({});
   const [webhookStatusMap, setWebhookStatusMap] = useState<Record<string, PageWebhookStatus>>({});
-  const [readinessRefreshKey, setReadinessRefreshKey] = useState(0);
 
   // Instagram Business Messaging state
   const [connectedInstagram, setConnectedInstagram] = useState<ConnectedInstagramAccount[]>([]);
@@ -277,7 +246,6 @@ export function PagesView() {
       setPageStatsMap({});
       setWebhookStatusMap({});
       setIgWebhookStatusMap({});
-      setLastSyncedAt('');
       setLoading(false);
       return;
     }
@@ -293,7 +261,6 @@ export function PagesView() {
       ]);
 
       setMetaConfig(serverStatus.config);
-      setLastSyncedAt(serverStatus.syncedAt || new Date().toISOString());
 
       let mergedPages = serverStatus.pages;
       if (tenantId) {
@@ -347,7 +314,6 @@ export function PagesView() {
       } else {
         setPendingIgSelection(null);
       }
-      setReadinessRefreshKey((k) => k + 1);
     } catch (err) {
       setErrorBanner(
         err instanceof Error
@@ -368,27 +334,23 @@ export function PagesView() {
   // Real-time Firestore sync for connected Facebook Pages + conversation stats
   useEffect(() => {
     if (!currentUser || !tenantId) {
-      setRealtimeLive(false);
       return;
     }
 
     const unsubPages = subscribeConnectedFacebookPages(
       tenantId,
-      (pages, syncedAt) => {
-        setRealtimeLive(true);
-        setLastSyncedAt(syncedAt);
+      (pages) => {
         setConnectedPages((prev) => mergePagesByFreshness(prev, pages));
       },
       () => {
-        setRealtimeLive(false);
+        // Keep current list on transient listener interruption
       }
     );
 
     const unsubStats = subscribeLivePageConversationStats(
       tenantId,
-      (statsByPageId, syncedAt) => {
+      (statsByPageId) => {
         setPageStatsMap(statsByPageId);
-        setLastSyncedAt(syncedAt);
       },
       () => {
         // Leave last known stats intact on transient listener interruption
@@ -579,14 +541,22 @@ export function PagesView() {
     try {
       const result = await connectSelectedMetaPages(currentUser, selectedPageIds);
       if (result.connected.length > 0) {
+        const hasWebhookWarn = (result.warnings || []).some((w) => w.code === 'WEBHOOK_NOT_SUBSCRIBED');
         showToast(
-          bn
+          hasWebhookWarn
+            ? bn
+              ? `${result.connected.length}টি পেজ সংযুক্ত হয়েছে। স্বয়ংক্রিয় মেসেজ গ্রহণ সক্রিয় করতে পেজ কার্ডে ক্লিক করুন।`
+              : `Connected ${result.connected.length} page(s). Enable auto-messaging on the page card if inactive.`
+            : bn
             ? `${result.connected.length}টি Facebook Page সফলভাবে সংযুক্ত হয়েছে!`
-            : `Connected ${result.connected.length} Facebook Page(s).`
+            : `Connected ${result.connected.length} Facebook Page(s).`,
+          hasWebhookWarn ? 'warning' : 'success'
         );
       }
       if (result.errors.length > 0) {
         setErrorBanner(result.errors.map((e) => e.error).join(' '));
+      } else if (result.warnings && result.warnings.length > 0) {
+        setErrorBanner(result.warnings.map((w) => w.message).join(' '));
       }
       setPendingSelection(null);
       setSelectedPageIds([]);
@@ -611,16 +581,24 @@ export function PagesView() {
         setConnectedPages((prev) =>
           prev.map((p) => (p.pageId === page.pageId ? res.page! : p))
         );
-        setLastSyncedAt(new Date().toISOString());
+      }
+      if (res.webhookStatus) {
+        setWebhookStatusMap((prev) => ({ ...prev, [page.pageId]: res.webhookStatus! }));
+      } else if (res.page?.connectionStatus === 'Connected') {
+        const ws = await fetchMetaPageWebhookStatus(currentUser, page.pageId).catch(() => null);
+        if (ws) {
+          setWebhookStatusMap((prev) => ({ ...prev, [page.pageId]: ws }));
+        }
       }
       void refreshFacebookPages();
-      setReadinessRefreshKey((k) => k + 1);
       showToast(
-        res.message || (bn ? 'টোকেন যাচাই সম্পন্ন হয়েছে।' : 'Token verification complete.'),
+        res.message || (bn ? 'সংযোগ যাচাই সম্পন্ন হয়েছে।' : 'Connection check complete.'),
         res.ok ? 'success' : 'warning'
       );
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : bn ? 'টোকেন যাচাই করা যায়নি।' : 'Token verification failed.');
+      const msg = err instanceof Error ? err.message : bn ? 'সংযোগ যাচাই করা যায়নি।' : 'Connection verification failed.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setValidatingPageId(null);
     }
@@ -641,15 +619,14 @@ export function PagesView() {
           delete next[disconnectTarget.pageId];
           return next;
         });
-        setLastSyncedAt(new Date().toISOString());
       }
       void refreshFacebookPages();
-      setReadinessRefreshKey((k) => k + 1);
-      const tone = res.webhookUnsubscribed ? 'info' : 'warning';
-      showToast(res.message, tone);
+      showToast(res.message, res.webhookUnsubscribed ? 'info' : 'success');
       setDisconnectTarget(null);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : bn ? 'পেজ ডিসকানেক্ট করা যায়নি।' : 'Failed to disconnect page.');
+      const msg = err instanceof Error ? err.message : bn ? 'পেজ ডিসকানেক্ট করা যায়নি।' : 'Failed to disconnect page.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setDisconnecting(false);
     }
@@ -666,18 +643,17 @@ export function PagesView() {
           p.pageId === page.pageId ? { ...p, aiAgentEnabled: res.aiAgentEnabled } : p
         )
       );
-      setLastSyncedAt(new Date().toISOString());
       void refreshFacebookPages();
-      setReadinessRefreshKey((k) => k + 1);
       showToast(res.message, res.aiAgentEnabled ? 'success' : 'info');
     } catch (err) {
-      setErrorBanner(
+      const msg =
         err instanceof Error
           ? err.message
           : bn
           ? 'AI অটো-রিপ্লাই স্ট্যাটাস পরিবর্তন করা যায়নি।'
-          : 'Failed to update AI auto-reply status.'
-      );
+          : 'Failed to update AI auto-reply status.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setTogglingAiPageId(null);
     }
@@ -690,19 +666,17 @@ export function PagesView() {
     try {
       const res = await subscribeMetaPageWebhook(currentUser, page.pageId);
       setWebhookStatusMap((prev) => ({ ...prev, [page.pageId]: res }));
-      setLastSyncedAt(new Date().toISOString());
-      setReadinessRefreshKey((k) => k + 1);
       showToast(
         res.message ||
           (bn
-            ? `“${page.pageName}” পেজে Webhook সক্রিয় হয়েছে।`
-            : `Webhook active for "${page.pageName}".`),
+            ? `“${page.pageName}” পেজে অটো-মেসেজ চালু হয়েছে।`
+            : `Auto-messaging active for "${page.pageName}".`),
         res.subscribed ? 'success' : 'warning'
       );
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : bn ? 'Webhook চালু করা যায়নি।' : 'Webhook subscription failed.'
-      );
+      const msg = err instanceof Error ? err.message : bn ? 'অটো-মেসেজ চালু করা যায়নি।' : 'Auto-messaging activation failed.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setSubscribingWebhookPageId(null);
     }
@@ -844,15 +818,14 @@ export function PagesView() {
           prev.map((a) => (a.igUserId === account.igUserId ? res.account! : a))
         );
       }
-      setReadinessRefreshKey((k) => k + 1);
       showToast(
         res.message || (bn ? 'Instagram টোকেন যাচাই সম্পন্ন হয়েছে।' : 'Instagram token verified.'),
         res.ok ? 'success' : 'warning'
       );
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : bn ? 'Instagram টোকেন যাচাই করা যায়নি।' : 'Instagram verification failed.'
-      );
+      const msg = err instanceof Error ? err.message : bn ? 'Instagram টোকেন যাচাই করা যায়নি।' : 'Instagram verification failed.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setValidatingIgId(null);
     }
@@ -869,13 +842,12 @@ export function PagesView() {
           prev.map((a) => (a.igUserId === disconnectIgTarget.igUserId ? res.account! : a))
         );
       }
-      setReadinessRefreshKey((k) => k + 1);
       showToast(res.message, 'info');
       setDisconnectIgTarget(null);
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : bn ? 'Instagram ডিসকানেক্ট করা যায়নি।' : 'Failed to disconnect Instagram.'
-      );
+      const msg = err instanceof Error ? err.message : bn ? 'Instagram ডিসকানেক্ট করা যায়নি।' : 'Failed to disconnect Instagram.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setDisconnectingIg(false);
     }
@@ -895,12 +867,11 @@ export function PagesView() {
           a.igUserId === account.igUserId ? { ...a, aiAgentEnabled: res.aiAgentEnabled } : a
         )
       );
-      setReadinessRefreshKey((k) => k + 1);
       showToast(res.message, res.aiAgentEnabled ? 'success' : 'info');
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : bn ? 'Instagram AI স্ট্যাটাস পরিবর্তন করা যায়নি।' : 'Failed to toggle Instagram AI.'
-      );
+      const msg = err instanceof Error ? err.message : bn ? 'Instagram AI স্ট্যাটাস পরিবর্তন করা যায়নি।' : 'Failed to toggle Instagram AI.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setTogglingAiIgId(null);
     }
@@ -913,18 +884,17 @@ export function PagesView() {
     try {
       const res = await subscribeInstagramWebhook(currentUser, account.igUserId);
       setIgWebhookStatusMap((prev) => ({ ...prev, [account.igUserId]: res }));
-      setReadinessRefreshKey((k) => k + 1);
       showToast(
         res.message ||
           (bn
-            ? `@${account.username}-এ Instagram Webhook সক্রিয় হয়েছে।`
-            : `Instagram Webhook active for @${account.username}.`),
+            ? `@${account.username}-এ Instagram অটো-মেসেজ সক্রিয় হয়েছে।`
+            : `Instagram auto-messaging active for @${account.username}.`),
         res.subscribed ? 'success' : 'warning'
       );
     } catch (err) {
-      setErrorBanner(
-        err instanceof Error ? err.message : bn ? 'Instagram Webhook চালু করা যায়নি।' : 'Instagram webhook failed.'
-      );
+      const msg = err instanceof Error ? err.message : bn ? 'Instagram অটো-মেসেজ চালু করা যায়নি।' : 'Instagram webhook failed.';
+      setErrorBanner(msg);
+      showToast(msg, 'warning');
     } finally {
       setSubscribingWebhookIgId(null);
     }
@@ -957,8 +927,7 @@ export function PagesView() {
 
   const filterCounts = useMemo(
     () => ({
-      all: connectedPages.length,
-      connected: connectedPages.filter((p) => p.connectionStatus === 'Connected').length,
+      active: connectedPages.filter((p) => p.connectionStatus !== 'Disconnected').length,
       attention: connectedPages.filter(
         (p) => p.connectionStatus !== 'Connected' && p.connectionStatus !== 'Disconnected'
       ).length,
@@ -970,7 +939,7 @@ export function PagesView() {
   const filteredPages = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return connectedPages.filter((p) => {
-      if (statusFilter === 'connected' && p.connectionStatus !== 'Connected') return false;
+      if (statusFilter === 'active' && p.connectionStatus === 'Disconnected') return false;
       if (
         statusFilter === 'attention' &&
         (p.connectionStatus === 'Connected' || p.connectionStatus === 'Disconnected')
@@ -992,11 +961,6 @@ export function PagesView() {
     [channels]
   );
 
-  const callbackUrlDisplay =
-    metaConfig?.redirectUri || `${window.location.origin}/api/meta/oauth/callback`;
-  const messengerWebhookUrl = `${window.location.origin}/api/webhooks/messenger`;
-  const instagramWebhookUrl = `${window.location.origin}/api/webhooks/instagram`;
-
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -1005,18 +969,10 @@ export function PagesView() {
           <h1 className="text-2xl font-bold text-gray-900 dark:text-gray-100">
             {bn ? 'Facebook পেজ ম্যানেজমেন্ট' : 'Facebook Page Management'}
           </h1>
-          <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span>
-              {bn
-                ? 'অফিসিয়াল Meta OAuth, Webhook এবং পেজভিত্তিক AI Sales Agent পরিচালনা করুন।'
-                : 'Manage official Meta OAuth connections, webhooks, and per-page AI Sales Agents.'}
-            </span>
-            {currentUser && lastSyncedAt && (
-              <span className="text-xs text-gray-400 dark:text-gray-500 tabular-nums">
-                · {realtimeLive ? (bn ? 'লাইভ সিঙ্ক' : 'Live sync') : bn ? 'শেষ সিঙ্ক' : 'Synced'}{' '}
-                {formatSyncTime(lastSyncedAt, bn)}
-              </span>
-            )}
+          <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">
+            {bn
+              ? 'আপনার Facebook ও Instagram পেজ সংযুক্ত করুন এবং পেজভিত্তিক AI Sales Agent নিয়ন্ত্রণ করুন।'
+              : 'Connect your Facebook & Instagram pages and control per-page AI Sales Agents.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1061,61 +1017,22 @@ export function PagesView() {
         </div>
       </div>
 
-      {/* Meta Configuration Notice (honest state when server env vars are missing) */}
+      {/* Clean merchant notice when connection service is temporarily unavailable */}
       {currentUser && metaConfig && !metaConfig.readyToConnect && (
-        <div className="p-4 rounded-2xl bg-[#FFFBF0] dark:bg-amber-950/30 border border-[#F3E5AB] dark:border-amber-900/50 text-sm text-[#92400E] dark:text-amber-200 space-y-3">
-          <div className="flex items-start gap-2.5">
-            <AlertTriangle size={18} className="shrink-0 mt-0.5 text-[#B45309] dark:text-amber-400" />
-            <div className="space-y-1">
-              <div className="font-bold">
-                {bn ? 'Configuration Required — Meta OAuth সেটআপ বাকি আছে' : 'Configuration Required — Meta OAuth setup pending'}
-              </div>
-              <p className="text-xs leading-relaxed opacity-90">
-                {bn
-                  ? 'আসল Facebook ও Instagram সংযোগ চালু করতে সার্ভার Environment Variables-এ নিচের ভেরিয়েবলগুলো সেট করুন:'
-                  : 'Add the following server environment variables to enable live Facebook & Instagram connections:'}{' '}
-                <span className="font-mono font-semibold">
-                  {metaConfig.missingEnvVars.join(', ')}
-                </span>
-                {' '}(+ <code className="font-mono">META_VERIFY_TOKEN</code>)
-              </p>
+        <div className="p-4 rounded-2xl bg-[#FFFBF0] dark:bg-amber-950/30 border border-[#F3E5AB] dark:border-amber-900/50 text-sm text-[#92400E] dark:text-amber-200 flex items-start gap-2.5">
+          <AlertTriangle size={18} className="shrink-0 mt-0.5 text-[#B45309] dark:text-amber-400" />
+          <div className="space-y-0.5">
+            <div className="font-semibold">
+              {bn
+                ? 'Facebook ও Instagram সংযোগ সেবা সাময়িকভাবে অনুপলব্ধ'
+                : 'Facebook & Instagram connection is temporarily unavailable'}
             </div>
+            <p className="text-xs leading-relaxed opacity-90">
+              {bn
+                ? 'সংযোগ সেবাটি চালু হলে এখান থেকেই এক ক্লিকে আপনার পেজ যুক্ত করতে পারবেন। সহায়তার জন্য সাপোর্ট টিম বা অ্যাডমিনের সাথে যোগাযোগ করুন।'
+                : 'Once connection setup is enabled by the administrator, you can link your pages here in one click. Please contact support for assistance.'}
+            </p>
           </div>
-
-          <div className="divide-y divide-amber-200/70 dark:divide-amber-900/50 text-[11px]">
-            {[
-              { label: 'OAuth Callback', value: callbackUrlDisplay },
-              { label: 'Messenger Webhook', value: messengerWebhookUrl },
-              { label: 'Instagram Webhook', value: instagramWebhookUrl },
-            ].map((row) => (
-              <div key={row.label} className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="min-w-0">
-                  <span className="font-semibold text-amber-900 dark:text-amber-300 mr-2">
-                    {row.label}:
-                  </span>
-                  <code className="font-mono break-all text-gray-800 dark:text-amber-100">
-                    {row.value}
-                  </code>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyText(row.value, row.label)}
-                  className="inline-flex items-center gap-1 font-semibold text-amber-900 dark:text-amber-300 hover:underline whitespace-nowrap shrink-0 self-start sm:self-center"
-                >
-                  <Copy size={12} />
-                  {bn ? 'কপি' : 'Copy'}
-                </button>
-              </div>
-            ))}
-          </div>
-
-          <AppLink
-            to="/super-admin/settings"
-            className="inline-flex items-center gap-1 text-xs font-semibold text-amber-900 dark:text-amber-300 hover:underline"
-          >
-            <ExternalLink size={12} />
-            {bn ? 'অ্যাডমিন হলে সিস্টেম API সেটিংস খুলুন' : 'Open Super Admin API Settings'}
-          </AppLink>
         </div>
       )}
 
@@ -1197,19 +1114,6 @@ export function PagesView() {
               </div>
             </div>
           </div>
-
-          <div className="mt-3.5 pt-3 border-t border-gray-100 dark:border-gray-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
-            <span className="inline-flex items-start sm:items-center gap-1.5">
-              <ShieldCheck size={14} className="text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
-              {bn
-                ? 'পেজ টোকেন সার্ভারে AES-256-GCM এনক্রিপ্ট করে রাখা হয়। AI Sales Agent আলাদাভাবে Groq (openai/gpt-oss-120b) ব্যবহার করে।'
-                : 'Page tokens are encrypted server-side with AES-256-GCM. AI Sales Agent runs independently on Groq (openai/gpt-oss-120b).'}
-            </span>
-            <span className="inline-flex items-center gap-1 font-mono text-[11px] text-gray-500 dark:text-gray-400 whitespace-nowrap shrink-0">
-              <KeyRound size={12} />
-              Graph {metaConfig?.graphApiVersion || 'v22.0'}
-            </span>
-          </div>
         </section>
       )}
 
@@ -1241,18 +1145,15 @@ export function PagesView() {
 
           {(pendingSelection.missingPermissions.length > 0 ||
             pendingSelection.declinedPermissions.length > 0) && (
-            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-900 dark:text-amber-200 space-y-1">
-              <div className="font-bold">
-                {bn ? 'কিছু Facebook পারমিশন অনুপস্থিত:' : 'Missing or declined Facebook permissions:'}
-              </div>
-              <div className="font-mono font-semibold">
-                {Array.from(
-                  new Set([
-                    ...pendingSelection.missingPermissions,
-                    ...pendingSelection.declinedPermissions,
-                  ])
-                ).join(', ')}
-              </div>
+            <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-900 dark:text-amber-200">
+              <span className="font-semibold">
+                {bn
+                  ? 'কিছু প্রয়োজনীয় Facebook অনুমতি দেওয়া হয়নি।'
+                  : 'Some required Facebook permissions were not granted.'}
+              </span>{' '}
+              {bn
+                ? 'মেসেজিং চালু রাখতে পুনরায় সংযোগের সময় সব অনুমতি অনুমোদন করুন।'
+                : 'Please allow all requested permissions when reconnecting to enable messaging.'}
             </div>
           )}
 
@@ -1305,18 +1206,11 @@ export function PagesView() {
                       <div className="text-xs text-gray-500 dark:text-gray-400 tabular-nums">
                         {page.pageCategory} · ID: <span className="font-mono">{page.pageId}</span>
                       </div>
-                      <div className="text-[11px] font-mono text-gray-500 dark:text-gray-400 truncate">
-                        {page.pageTasks.length > 0
-                          ? page.pageTasks.slice(0, 5).join(', ')
-                          : bn
-                          ? 'কোনো Page Task পাওয়া যায়নি'
-                          : 'No Page tasks returned'}
-                      </div>
                       {!page.hasRequiredTasks && (
                         <div className="text-[11px] text-rose-600 dark:text-rose-400 font-medium">
                           {bn
-                            ? 'প্রয়োজনীয় MESSAGING/MANAGE অ্যাক্সেস নেই।'
-                            : 'Missing required MESSAGING/MANAGE access.'}
+                            ? 'এই পেজে মেসেজ পরিচালনার প্রয়োজনীয় অ্যাক্সেস নেই।'
+                            : 'This page does not have messaging management access.'}
                         </div>
                       )}
                     </div>
@@ -1376,50 +1270,55 @@ export function PagesView() {
         </div>
 
         {/* Search & Filter Toolbar */}
-        {currentUser && connectedPages.length > 0 && (
+        {currentUser && connectedPages.length > 0 && (filterCounts.active > 1 || filterCounts.disconnected > 0 || filterCounts.attention > 0) && (
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search
-                size={15}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none"
-              />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={
-                  bn ? 'পেজের নাম, ক্যাটাগরি বা ID খুঁজুন...' : 'Search by page name, category, or ID...'
-                }
-                className="w-full pl-9 pr-3 py-2 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#171A21] text-sm text-gray-900 dark:text-gray-100 outline-none focus:border-[#D9571A]"
-              />
-            </div>
+            {filterCounts.active > 1 && (
+              <div className="relative flex-1 max-w-md">
+                <Search
+                  size={15}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={
+                    bn ? 'পেজের নাম বা ID খুঁজুন...' : 'Search by page name or ID...'
+                  }
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-gray-200 dark:border-gray-800 bg-white dark:bg-[#171A21] text-sm text-gray-900 dark:text-gray-100 outline-none focus:border-[#D9571A]"
+                />
+              </div>
+            )}
 
-            <div className="flex flex-wrap items-center gap-1 bg-gray-100 dark:bg-[#11141B] p-1 rounded-xl self-start md:self-center">
-              {(
-                [
-                  { key: 'all', labelBn: 'সব', labelEn: 'All', count: filterCounts.all },
-                  { key: 'connected', labelBn: 'সংযুক্ত', labelEn: 'Connected', count: filterCounts.connected },
-                  { key: 'attention', labelBn: 'সমস্যা', labelEn: 'Attention', count: filterCounts.attention },
-                  { key: 'disconnected', labelBn: 'বিচ্ছিন্ন', labelEn: 'Disconnected', count: filterCounts.disconnected },
-                ] as const
-              ).map((tab) => {
-                const active = statusFilter === tab.key;
-                return (
-                  <button
-                    key={tab.key}
-                    type="button"
-                    onClick={() => setStatusFilter(tab.key)}
-                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
-                      active
-                        ? 'bg-white dark:bg-[#171A21] text-gray-900 dark:text-gray-100 shadow-xs'
-                        : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100'
-                    }`}
-                  >
-                    {bn ? tab.labelBn : tab.labelEn} ({tab.count})
-                  </button>
-                );
-              })}
-            </div>
+            {(filterCounts.disconnected > 0 || filterCounts.attention > 0) && (
+              <div className="flex flex-wrap items-center gap-1 bg-gray-100 dark:bg-[#11141B] p-1 rounded-xl self-start md:self-center">
+                {(
+                  [
+                    { key: 'active', labelBn: 'সক্রিয় পেজ', labelEn: 'Active', count: filterCounts.active, show: true },
+                    { key: 'attention', labelBn: 'সমস্যা', labelEn: 'Attention', count: filterCounts.attention, show: filterCounts.attention > 0 },
+                    { key: 'disconnected', labelBn: 'বিচ্ছিন্ন', labelEn: 'Disconnected', count: filterCounts.disconnected, show: filterCounts.disconnected > 0 },
+                  ] as const
+                )
+                  .filter((tab) => tab.show)
+                  .map((tab) => {
+                    const active = statusFilter === tab.key;
+                    return (
+                      <button
+                        key={tab.key}
+                        type="button"
+                        onClick={() => setStatusFilter(tab.key)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap tabular-nums ${
+                          active
+                            ? 'bg-white dark:bg-[#171A21] text-gray-900 dark:text-gray-100 shadow-xs'
+                            : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-gray-100'
+                        }`}
+                      >
+                        {bn ? tab.labelBn : tab.labelEn} ({tab.count})
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
           </div>
         )}
 
@@ -1440,19 +1339,19 @@ export function PagesView() {
                 : 'Each workspace isolates its own Facebook Pages and encrypted credentials.'}
             </p>
           </div>
-        ) : connectedPages.length === 0 ? (
+        ) : connectedPages.length === 0 || (statusFilter === 'active' && filterCounts.active === 0 && !searchQuery) ? (
           <div className="bg-white dark:bg-[#171A21] rounded-2xl border border-dashed border-gray-200 dark:border-gray-700 p-10 text-center space-y-3">
             <div className="w-12 h-12 mx-auto rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-[#1877F2] flex items-center justify-center">
               <FacebookIcon className="w-6 h-6" />
             </div>
             <div className="space-y-1">
               <div className="text-sm font-bold text-gray-900 dark:text-gray-100">
-                {bn ? 'এখনো কোনো Facebook Page সংযুক্ত নেই' : 'No Facebook Pages connected yet'}
+                {bn ? 'এখনো কোনো সক্রিয় Facebook Page সংযুক্ত নেই' : 'No active Facebook Pages connected'}
               </div>
               <p className="text-xs text-gray-500 dark:text-gray-400 max-w-md mx-auto">
                 {bn
-                  ? 'উপরের “Facebook Page সংযোগ করুন” বাটনে ক্লিক করে অফিসিয়াল Meta OAuth-এর মাধ্যমে আপনার পরিচালিত পেজ যুক্ত করুন।'
-                  : 'Click "Connect Facebook Page" above to authorize and link your managed pages through Meta OAuth.'}
+                  ? 'উপরের “Facebook Page সংযোগ করুন” বাটনে ক্লিক করে আপনার Facebook Page যুক্ত করুন।'
+                  : 'Click "Connect Facebook Page" above to authorize and link your managed pages.'}
               </p>
             </div>
           </div>
@@ -1465,7 +1364,7 @@ export function PagesView() {
               type="button"
               onClick={() => {
                 setSearchQuery('');
-                setStatusFilter('all');
+                setStatusFilter('active');
               }}
               className="text-xs font-semibold text-[#D9571A] hover:underline"
             >
@@ -1480,7 +1379,6 @@ export function PagesView() {
                 page={page}
                 stats={pageStatsMap[page.pageId]}
                 webhookStatus={webhookStatusMap[page.pageId]}
-                lastSyncedAt={lastSyncedAt}
                 bn={bn}
                 validating={validatingPageId === page.pageId}
                 togglingAI={togglingAiPageId === page.pageId}
@@ -1636,7 +1534,7 @@ export function PagesView() {
             </button>
           </div>
 
-          {connectedInstagram.length === 0 ? (
+          {connectedInstagram.filter((a) => a.connectionStatus !== 'Disconnected').length === 0 ? (
             <div className="bg-white dark:bg-[#171A21] rounded-2xl border border-dashed border-gray-200 dark:border-gray-700 p-8 text-center space-y-2.5">
               <div className="mx-auto flex justify-center">
                 <ChannelGlyph channel="instagram" size="lg" />
@@ -1648,13 +1546,15 @@ export function PagesView() {
               </div>
               <p className="text-xs text-gray-500 dark:text-gray-400 max-w-md mx-auto">
                 {bn
-                  ? 'আপনার Facebook Page-এর সাথে যুক্ত Instagram Professional অ্যাকাউন্টটি instagram_basic ও instagram_manage_messages পারমিশনসহ সংযুক্ত করুন।'
-                  : 'Connect your Instagram Professional account linked to a Facebook Page using instagram_basic and instagram_manage_messages.'}
+                  ? 'আপনার Facebook Page-এর সাথে যুক্ত Instagram Professional অ্যাকাউন্ট সংযুক্ত করে DM অটো-রিপ্লাই চালু করুন।'
+                  : 'Connect your Instagram Professional account linked to a Facebook Page to enable DM auto-replies.'}
               </p>
             </div>
           ) : (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-              {connectedInstagram.map((acc) => {
+              {connectedInstagram
+                .filter((a) => a.connectionStatus !== 'Disconnected')
+                .map((acc) => {
                 const st = STATUS_DISPLAY[acc.connectionStatus];
                 const isDisconnected = acc.connectionStatus === 'Disconnected';
                 const isConnected = acc.connectionStatus === 'Connected';
@@ -1692,44 +1592,6 @@ export function PagesView() {
 
                     <div className="divide-y divide-gray-100 dark:divide-gray-800 border-t border-gray-100 dark:border-gray-800 text-xs">
                       <div className="py-2.5 flex items-center justify-between gap-2">
-                        <span className="text-gray-500 dark:text-gray-400 inline-flex items-center gap-1">
-                          <Clock size={12} /> {bn ? 'টোকেন স্বাস্থ্য' : 'Token Verification'}
-                        </span>
-                        <span className="font-medium text-gray-800 dark:text-gray-200 tabular-nums">
-                          {formatDateBn(acc.tokenExpiresAt, bn)}
-                          {acc.lastTokenValidationAt
-                            ? ` · ${formatDateBn(acc.lastTokenValidationAt, bn)}`
-                            : ''}
-                        </span>
-                      </div>
-                      <div className="py-2.5 flex items-center justify-between gap-2">
-                        <span className="text-gray-500 dark:text-gray-400">Webhook</span>
-                        {isDisconnected ? (
-                          <span className="text-gray-400">{bn ? 'বিচ্ছিন্ন' : 'Not Connected'}</span>
-                        ) : !ws ? (
-                          <span className="text-gray-400">{bn ? 'যাচাই হচ্ছে...' : 'Checking...'}</span>
-                        ) : ws.subscribed ? (
-                          <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
-                            <CheckCircle2 size={13} /> {bn ? 'সক্রিয়' : 'Active'}
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={subscribingWebhookIgId === acc.igUserId}
-                            onClick={() => void handleSubscribeInstagramWebhook(acc)}
-                            className="font-semibold text-[#D9571A] hover:underline disabled:opacity-60"
-                          >
-                            {subscribingWebhookIgId === acc.igUserId
-                              ? bn
-                                ? 'চালু হচ্ছে...'
-                                : 'Enabling...'
-                              : bn
-                              ? 'Webhook চালু করুন'
-                              : 'Enable Webhook'}
-                          </button>
-                        )}
-                      </div>
-                      <div className="py-2.5 flex items-center justify-between gap-2">
                         <span className="text-gray-700 dark:text-gray-200 font-medium inline-flex items-center gap-1.5">
                           <Sparkles
                             size={13}
@@ -1765,6 +1627,27 @@ export function PagesView() {
                           />
                         </div>
                       </div>
+                      {isConnected && ws && !ws.subscribed && (
+                        <div className="py-2.5 flex items-center justify-between gap-2 text-amber-700 dark:text-amber-400">
+                          <span className="font-medium">
+                            {bn ? 'স্বয়ংক্রিয় DM গ্রহণ চালু নেই' : 'Auto-DM is inactive'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={subscribingWebhookIgId === acc.igUserId}
+                            onClick={() => void handleSubscribeInstagramWebhook(acc)}
+                            className="font-semibold text-[#D9571A] hover:underline disabled:opacity-60"
+                          >
+                            {subscribingWebhookIgId === acc.igUserId
+                              ? bn
+                                ? 'চালু হচ্ছে...'
+                                : 'Enabling...'
+                              : bn
+                              ? 'চালু করুন'
+                              : 'Enable'}
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     <div className="pt-3 border-t border-gray-100 dark:border-gray-800 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -1842,9 +1725,6 @@ export function PagesView() {
         </section>
       )}
 
-      {/* Live Meta Readiness Verification Panel */}
-      <MetaChannelReadinessPanel refreshTrigger={readinessRefreshKey} />
-
       {/* Disconnect Facebook Page Confirmation Modal */}
       {disconnectTarget && (
         <div
@@ -1876,13 +1756,13 @@ export function PagesView() {
                   </li>
                   <li>
                     {bn
-                      ? 'সার্ভারে সংরক্ষিত এনক্রিপ্টেড পেজ টোকেন স্থায়ীভাবে মুছে ফেলা হবে।'
-                      : 'Stored AES-256-GCM encrypted credentials are permanently removed.'}
+                      ? 'সংরক্ষিত পেজ সংযোগ তথ্য স্থায়ীভাবে মুছে ফেলা হবে।'
+                      : 'Stored connection credentials are permanently removed.'}
                   </li>
                   <li>
                     {bn
-                      ? 'সমর্থিত হলে Meta Graph API থেকে Webhook সাবস্ক্রিপশন বাতিলের চেষ্টা করা হবে।'
-                      : 'Meta webhook subscription is revoked where supported.'}
+                      ? 'সমর্থিত হলে Facebook থেকে স্বয়ংক্রিয় মেসেজ সংযোগ বাতিল করা হবে।'
+                      : 'Automatic message sync is turned off where supported.'}
                   </li>
                   <li>
                     {bn
@@ -2026,10 +1906,7 @@ export function PagesView() {
           user={currentUser}
           bn={bn}
           onClose={() => setSettingsTarget(null)}
-          onSaved={() => {
-            setLastSyncedAt(new Date().toISOString());
-            setReadinessRefreshKey((k) => k + 1);
-          }}
+          onSaved={() => {}}
           showToast={showToast}
         />
       )}

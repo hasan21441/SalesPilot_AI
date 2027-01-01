@@ -200,7 +200,7 @@ export async function sendMessengerTextMessage(
       ok: false,
       messageId: '',
       errorCode: 'TOKEN_DECRYPT_FAILED',
-      errorMessage: 'সার্ভারে TOKEN_ENCRYPTION_KEY পাওয়া যায়নি বা পেজ টোকেন ডিক্রিপ্ট করা যায়নি।',
+      errorMessage: 'পেজ সংযোগ যাচাই করা যায়নি। অনুগ্রহ করে পেজটি পুনরায় সংযোগ করুন বা অ্যাডমিনের সাথে যোগাযোগ করুন।',
     };
   }
 
@@ -270,6 +270,7 @@ export async function sendMessengerTextMessage(
           {
             connectionStatus: metaSubcode === 463 ? 'Token Expired' : 'Reauthorization Required',
             lastTokenValidationAt: new Date().toISOString(),
+            aiAgentEnabled: false,
           },
           adminCtx
         ).catch(() => {});

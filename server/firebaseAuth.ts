@@ -334,18 +334,14 @@ export async function syncFacebookPageMetadataToFirestore(
   const docUrl = getFirestoreDocUrl(`tenants/${safeTenantId}/facebookPages/${safePageId}`);
   const nowIso = new Date().toISOString();
 
-  const existingConnectedAt = options?.preserveConnectedAt
-    ? await fetchExistingConnectedAt(docUrl, rawIdToken)
+  const existingDoc = options?.preserveConnectedAt
+    ? await fetchExistingFacebookPageDoc(docUrl, rawIdToken)
     : null;
 
-  const fields = {
-    pageId: { stringValue: safePageId },
+  const mutableFields = {
     pageName: { stringValue: meta.pageName.slice(0, 160) },
     pagePicture: { stringValue: meta.pagePicture.slice(0, 800) },
     pageCategory: { stringValue: meta.pageCategory.slice(0, 120) },
-    connectedBy: { stringValue: sanitizeId(meta.connectedBy) },
-    tenantId: { stringValue: safeTenantId },
-    ownerId: { stringValue: sanitizeId(meta.ownerId) },
     connectionStatus: { stringValue: meta.connectionStatus },
     grantedPermissions: toStringArrayField(meta.grantedPermissions),
     pageTasks: toStringArrayField(meta.pageTasks),
@@ -353,12 +349,28 @@ export async function syncFacebookPageMetadataToFirestore(
     tokenExpiresAt: { stringValue: meta.tokenExpiresAt.slice(0, 64) },
     lastTokenValidationAt: { stringValue: meta.lastTokenValidationAt.slice(0, 64) },
     aiAgentEnabled: { booleanValue: Boolean(meta.aiAgentEnabled) },
-    connectedAt: { timestampValue: existingConnectedAt || nowIso },
     updatedAt: { timestampValue: nowIso },
   };
 
+  const fields = existingDoc
+    ? mutableFields
+    : {
+        pageId: { stringValue: safePageId },
+        ...mutableFields,
+        connectedBy: { stringValue: sanitizeId(meta.connectedBy) },
+        tenantId: { stringValue: safeTenantId },
+        ownerId: { stringValue: sanitizeId(meta.ownerId) },
+        connectedAt: { timestampValue: nowIso },
+      };
+
+  const targetUrl = existingDoc
+    ? `${docUrl}?${Object.keys(mutableFields)
+        .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
+        .join('&')}`
+    : docUrl;
+
   try {
-    const resp = await fetch(docUrl, {
+    const resp = await fetch(targetUrl, {
       method: 'PATCH',
       headers: {
         Authorization: `Bearer ${rawIdToken}`,
@@ -383,18 +395,14 @@ export async function syncFacebookPageMetadataToFirestore(
   }
 }
 
-async function fetchExistingConnectedAt(docUrl: string, rawIdToken: string): Promise<string | null> {
+async function fetchExistingFacebookPageDoc(docUrl: string, rawIdToken: string): Promise<boolean> {
   try {
     const resp = await fetch(docUrl, {
       method: 'GET',
       headers: { Authorization: `Bearer ${rawIdToken}` },
     });
-    if (!resp.ok) return null;
-    const data = (await resp.json()) as {
-      fields?: { connectedAt?: { timestampValue?: string } };
-    };
-    return data.fields?.connectedAt?.timestampValue || null;
+    return resp.ok;
   } catch {
-    return null;
+    return false;
   }
 }

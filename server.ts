@@ -1183,8 +1183,12 @@ export async function createApp() {
       return;
     }
 
+    const isServerlessRuntime = Boolean(
+      process.env['VERCEL'] || process.env['AWS_LAMBDA_FUNCTION_NAME']
+    );
     const connected: ReturnType<typeof toClientSafePage>[] = [];
     const errors: Array<{ pageId: string; error: string }> = [];
+    const warnings: Array<{ pageId: string; code: string; message: string }> = [];
 
     for (const pageId of selectedIds) {
       const candidate = pending.pages.find((p) => p.pageId === pageId);
@@ -1203,21 +1207,47 @@ export async function createApp() {
       }
 
       try {
-        const previousEntry = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, candidate.pageId);
+        const previousEntry = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, candidate.pageId, {
+          callerCtx: buildCallerContext(authUser.rawToken),
+        });
         const inspected = await inspectMetaPageToken(
           candidate.pageId,
           candidate.accessToken,
           candidate.grantedPermissions
         );
+
+        let webhookSubscribed = false;
+        let webhookError = '';
         if (inspected.connectionStatus === 'Connected') {
-          await subscribePageToAppWebhook(candidate.pageId, candidate.accessToken).catch(() => {});
+          const subResult = await subscribePageToAppWebhook(candidate.pageId, candidate.accessToken);
+          if (subResult.ok) {
+            const verifiedSub = await inspectPageWebhookSubscription(candidate.pageId, candidate.accessToken);
+            webhookSubscribed = Boolean(verifiedSub.ok && verifiedSub.subscribed);
+            if (!webhookSubscribed) {
+              webhookError = verifiedSub.error || 'SUBSCRIPTION_NOT_CONFIRMED';
+            }
+          } else {
+            webhookError = subResult.error || 'SUBSCRIBE_FAILED';
+          }
+          if (!webhookSubscribed) {
+            console.error(
+              JSON.stringify({
+                scope: 'meta_page_connect',
+                outcome: 'webhook_subscribe_failed',
+                tenantId: tenantResult.tenantId,
+                pageId: candidate.pageId,
+                error: webhookError,
+              })
+            );
+          }
         }
+
         const nowIso = new Date().toISOString();
         const isConnectedStatus = inspected.connectionStatus === 'Connected';
         const pageAiEnabled = previousEntry
           ? previousEntry.connectionStatus === 'Disconnected'
             ? isConnectedStatus
-            : previousEntry.aiAgentEnabled
+            : Boolean(previousEntry.aiAgentEnabled)
           : isConnectedStatus;
 
         const saved = saveEncryptedPageConnection({
@@ -1237,39 +1267,70 @@ export async function createApp() {
           aiAgentEnabled: pageAiEnabled,
         });
 
-        await Promise.all([
-          syncPageVaultToFirestore(saved, {
-            previousSecretReference: previousEntry?.tokenSecretReference,
-            accessToken: candidate.accessToken,
-          }),
-          syncFacebookPageMetadataToFirestore(
-            {
+        const vaultSynced = await syncPageVaultToFirestore(saved, {
+          previousSecretReference: previousEntry?.tokenSecretReference,
+          accessToken: candidate.accessToken,
+        });
+
+        if (!vaultSynced) {
+          console.error(
+            JSON.stringify({
+              scope: 'meta_page_connect',
+              outcome: 'vault_sync_failed',
+              tenantId: tenantResult.tenantId,
               pageId: saved.pageId,
-              pageName: saved.pageName,
-              pagePicture: saved.pagePicture,
-              pageCategory: saved.pageCategory,
-              connectedBy: saved.connectedBy,
-              tenantId: saved.tenantId,
-              ownerId: saved.tenantId,
-              connectionStatus: saved.connectionStatus,
-              grantedPermissions: saved.grantedPermissions,
-              pageTasks: saved.pageTasks,
-              tokenSecretReference: saved.tokenSecretReference,
-              tokenExpiresAt: saved.tokenExpiresAt,
-              lastTokenValidationAt: saved.lastTokenValidationAt,
-              aiAgentEnabled: saved.aiAgentEnabled,
-            },
-            authUser.rawToken,
-            { preserveConnectedAt: true }
-          ),
-        ]);
+              serverless: isServerlessRuntime,
+            })
+          );
+          if (isServerlessRuntime) {
+            errors.push({
+              pageId: saved.pageId,
+              error: `"${candidate.pageName}" পেজের নিরাপদ সংযোগ সার্ভারে সংরক্ষণ করা যায়নি। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।`,
+            });
+            continue;
+          }
+          warnings.push({
+            pageId: saved.pageId,
+            code: 'VAULT_SYNC_LOCAL_ONLY',
+            message: `"${candidate.pageName}" লোকাল সার্ভারে সংরক্ষিত হয়েছে, তবে ক্লাউড সিঙ্ক সম্পন্ন হয়নি।`,
+          });
+        }
+
+        await syncFacebookPageMetadataToFirestore(
+          {
+            pageId: saved.pageId,
+            pageName: saved.pageName,
+            pagePicture: saved.pagePicture,
+            pageCategory: saved.pageCategory,
+            connectedBy: saved.connectedBy,
+            tenantId: saved.tenantId,
+            ownerId: saved.tenantId,
+            connectionStatus: saved.connectionStatus,
+            grantedPermissions: saved.grantedPermissions,
+            pageTasks: saved.pageTasks,
+            tokenSecretReference: saved.tokenSecretReference,
+            tokenExpiresAt: saved.tokenExpiresAt,
+            lastTokenValidationAt: saved.lastTokenValidationAt,
+            aiAgentEnabled: saved.aiAgentEnabled,
+          },
+          authUser.rawToken,
+          { preserveConnectedAt: true }
+        );
+
+        if (inspected.connectionStatus === 'Connected' && !webhookSubscribed) {
+          warnings.push({
+            pageId: saved.pageId,
+            code: 'WEBHOOK_NOT_SUBSCRIBED',
+            message: `"${candidate.pageName}" সংযুক্ত হয়েছে, তবে স্বয়ংক্রিয় মেসেজ গ্রহণ এখনো সক্রিয় হয়নি। পেজ কার্ড থেকে “সক্রিয় করুন” বাটনে ক্লিক করুন।`,
+          });
+        }
 
         connected.push(toClientSafePage(saved));
       } catch (err) {
         if (err instanceof MissingEncryptionKeyError) {
+          console.error(JSON.stringify({ scope: 'meta_page_connect', outcome: 'encryption_key_missing' }));
           res.status(503).json({
-            error:
-              'সার্ভারে TOKEN_ENCRYPTION_KEY কনফিগার করা নেই। Settings > Secrets প্যানেল থেকে এনক্রিপশন কী যুক্ত করুন।',
+            error: 'এই মুহূর্তে পেজ সংযোগ সংরক্ষণ করা যাচ্ছে না। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।',
           });
           return;
         }
@@ -1296,6 +1357,7 @@ export async function createApp() {
       ok: connected.length > 0,
       connected,
       errors,
+      warnings,
     });
   });
 
@@ -1412,7 +1474,10 @@ export async function createApp() {
     }
 
     await hydratePlatformSecretsFromFirestore().catch(() => false);
-    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!record) {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
       return;
@@ -1423,13 +1488,18 @@ export async function createApp() {
       const nowIso = new Date().toISOString();
 
       if (!decryptedToken) {
-        const updated = await updatePageValidationRecordWithFirestore(tenantResult.tenantId, pageId, {
-          connectionStatus: 'Reauthorization Required',
-          lastTokenValidationAt: nowIso,
-          aiAgentEnabled: false,
-        });
+        const updated = await updatePageValidationRecordWithFirestore(
+          tenantResult.tenantId,
+          pageId,
+          {
+            connectionStatus: 'Reauthorization Required',
+            lastTokenValidationAt: nowIso,
+            aiAgentEnabled: false,
+          },
+          { callerCtx }
+        );
         if (updated) {
-          await syncFacebookPageMetadataToFirestore(
+          const fsSync = await syncFacebookPageMetadataToFirestore(
             {
               pageId: updated.pageId,
               pageName: updated.pageName,
@@ -1449,6 +1519,12 @@ export async function createApp() {
             authUser.rawToken,
             { preserveConnectedAt: true }
           );
+          if (!fsSync.ok) {
+            res.status(fsSync.status >= 400 ? fsSync.status : 500).json({
+              error: fsSync.error || 'পেজের সংযোগ স্ট্যাটাস সংরক্ষণ করা যায়নি।',
+            });
+            return;
+          }
         }
         res.json({
           ok: false,
@@ -1459,17 +1535,26 @@ export async function createApp() {
       }
 
       const inspected = await inspectMetaPageToken(pageId, decryptedToken, record.grantedPermissions);
-      const updated = await updatePageValidationRecordWithFirestore(tenantResult.tenantId, pageId, {
-        connectionStatus: inspected.connectionStatus,
-        grantedPermissions: inspected.grantedPermissions,
-        tokenExpiresAt: inspected.tokenExpiresAt,
-        dataAccessExpiresAt: inspected.dataAccessExpiresAt,
-        lastTokenValidationAt: nowIso,
-        aiAgentEnabled: inspected.connectionStatus === 'Connected' ? record.aiAgentEnabled : false,
-      });
+      const webhookStatus =
+        inspected.connectionStatus === 'Connected'
+          ? await inspectPageWebhookSubscription(pageId, decryptedToken).catch(() => null)
+          : null;
+      const updated = await updatePageValidationRecordWithFirestore(
+        tenantResult.tenantId,
+        pageId,
+        {
+          connectionStatus: inspected.connectionStatus,
+          grantedPermissions: inspected.grantedPermissions,
+          tokenExpiresAt: inspected.tokenExpiresAt,
+          dataAccessExpiresAt: inspected.dataAccessExpiresAt,
+          lastTokenValidationAt: nowIso,
+          aiAgentEnabled: inspected.connectionStatus === 'Connected' ? Boolean(record.aiAgentEnabled) : false,
+        },
+        { callerCtx }
+      );
 
       if (updated) {
-        await syncFacebookPageMetadataToFirestore(
+        const fsSync = await syncFacebookPageMetadataToFirestore(
           {
             pageId: updated.pageId,
             pageName: updated.pageName,
@@ -1489,6 +1574,12 @@ export async function createApp() {
           authUser.rawToken,
           { preserveConnectedAt: true }
         );
+        if (!fsSync.ok) {
+          res.status(fsSync.status >= 400 ? fsSync.status : 500).json({
+            error: fsSync.error || 'পেজের সংযোগ স্ট্যাটাস সংরক্ষণ করা যায়নি।',
+          });
+          return;
+        }
       }
 
       res.setHeader('Cache-Control', 'no-store');
@@ -1496,15 +1587,27 @@ export async function createApp() {
         ok: inspected.connectionStatus === 'Connected',
         message: inspected.message,
         page: updated ? toClientSafePage(updated) : null,
+        webhookStatus: webhookStatus
+          ? {
+              ok: webhookStatus.ok,
+              pageId,
+              subscribed: webhookStatus.subscribed,
+              fields: webhookStatus.fields,
+              appMatched: webhookStatus.appMatched,
+              error: webhookStatus.error || '',
+              checkedAt: nowIso,
+            }
+          : null,
       });
     } catch (err) {
       if (err instanceof MissingEncryptionKeyError) {
+        console.error(JSON.stringify({ scope: 'meta_validate_token', outcome: 'encryption_key_missing' }));
         res.status(503).json({
-          error: 'TOKEN_ENCRYPTION_KEY কনফিগার করা নেই বলে টোকেন ডিক্রিপ্ট করা যায়নি।',
+          error: 'এই মুহূর্তে সংযোগ যাচাই করা যাচ্ছে না। অনুগ্রহ করে অ্যাডমিনের সাথে যোগাযোগ করুন।',
         });
         return;
       }
-      res.status(500).json({ error: 'টোকেন যাচাই করতে সমস্যা হয়েছে।' });
+      res.status(500).json({ error: 'সংযোগ যাচাই করতে সমস্যা হয়েছে।' });
     }
   });
 
@@ -1532,7 +1635,10 @@ export async function createApp() {
     }
 
     await hydratePlatformSecretsFromFirestore().catch(() => false);
-    const existing = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const existing = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!existing) {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
       return;
@@ -1551,13 +1657,15 @@ export async function createApp() {
       // Proceed safely to local encrypted token invalidation and deletion
     }
 
-    const updated = await disconnectPageTokenWithFirestore(tenantResult.tenantId, pageId);
+    const updated = await disconnectPageTokenWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!updated) {
       res.status(404).json({ error: 'পেজ ডিসকানেক্ট করা যায়নি।' });
       return;
     }
 
-    await syncFacebookPageMetadataToFirestore(
+    const fsSync = await syncFacebookPageMetadataToFirestore(
       {
         pageId: updated.pageId,
         pageName: updated.pageName,
@@ -1577,6 +1685,12 @@ export async function createApp() {
       authUser.rawToken,
       { preserveConnectedAt: true }
     );
+    if (!fsSync.ok) {
+      res.status(fsSync.status >= 400 ? fsSync.status : 500).json({
+        error: fsSync.error || 'পেজ ডিসকানেক্ট সংরক্ষণ করা যায়নি।',
+      });
+      return;
+    }
 
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -1585,7 +1699,7 @@ export async function createApp() {
       webhookUnsubscribed,
       webhookUnsubscribeError,
       message: webhookUnsubscribed
-        ? `"${updated.pageName}" সফলভাবে ডিসকানেক্ট হয়েছে, Webhook আনসাবস্ক্রাইব হয়েছে এবং AI অটোমেশন বন্ধ করা হয়েছে।`
+        ? `"${updated.pageName}" সফলভাবে ডিসকানেক্ট হয়েছে এবং AI অটোমেশন বন্ধ করা হয়েছে।`
         : `"${updated.pageName}" ডিসকানেক্ট হয়েছে এবং সংরক্ষিত টোকেন মুছে ফেলা হয়েছে।`,
     });
   });
@@ -1613,19 +1727,25 @@ export async function createApp() {
       return;
     }
 
-    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!record || record.connectionStatus === 'Disconnected') {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page সংযুক্ত পাওয়া যায়নি।' });
       return;
     }
 
     const aiEnabled = Boolean(req.body?.aiEnabled);
-    const updated = await updatePageValidationRecordWithFirestore(tenantResult.tenantId, pageId, {
-      aiAgentEnabled: aiEnabled,
-    });
+    const updated = await updatePageValidationRecordWithFirestore(
+      tenantResult.tenantId,
+      pageId,
+      { aiAgentEnabled: aiEnabled },
+      { callerCtx }
+    );
 
     if (updated) {
-      await syncFacebookPageMetadataToFirestore(
+      const fsSync = await syncFacebookPageMetadataToFirestore(
         {
           pageId: updated.pageId,
           pageName: updated.pageName,
@@ -1645,6 +1765,12 @@ export async function createApp() {
         authUser.rawToken,
         { preserveConnectedAt: true }
       );
+      if (!fsSync.ok) {
+        res.status(fsSync.status >= 400 ? fsSync.status : 500).json({
+          error: fsSync.error || 'AI স্ট্যাটাস সংরক্ষণ করা যায়নি।',
+        });
+        return;
+      }
     }
 
     res.setHeader('Cache-Control', 'no-store');
@@ -1677,7 +1803,10 @@ export async function createApp() {
       return;
     }
 
-    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!record || record.connectionStatus === 'Disconnected') {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
       return;
@@ -1711,7 +1840,10 @@ export async function createApp() {
       return;
     }
 
-    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!record || record.connectionStatus === 'Disconnected') {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
       return;
@@ -1777,7 +1909,10 @@ export async function createApp() {
     }
 
     await hydratePlatformSecretsFromFirestore().catch(() => false);
-    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!record || record.connectionStatus === 'Disconnected') {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
       return;
@@ -1838,7 +1973,10 @@ export async function createApp() {
     }
 
     await hydratePlatformSecretsFromFirestore().catch(() => false);
-    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const record = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx,
+    });
     if (!record || record.connectionStatus === 'Disconnected') {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook Page পাওয়া যায়নি।' });
       return;
@@ -1857,12 +1995,21 @@ export async function createApp() {
 
     const sub = await subscribePageToAppWebhook(pageId, decryptedToken);
     if (!sub.ok) {
+      console.error(
+        JSON.stringify({
+          scope: 'meta_subscribe_webhook',
+          outcome: 'subscribe_failed',
+          tenantId: tenantResult.tenantId,
+          pageId,
+          error: sub.error || 'UNKNOWN',
+        })
+      );
       res.status(502).json({
         ok: false,
         error:
           sub.error === 'NETWORK_ERROR'
-            ? 'Meta Graph API-এর সাথে সংযোগে সমস্যা হয়েছে।'
-            : `Webhook সাবস্ক্রিপশন ব্যর্থ হয়েছে (${sub.error || 'UNKNOWN'})। pages_manage_metadata পারমিশন নিশ্চিত করুন।`,
+            ? 'Meta-র সাথে সংযোগে সাময়িক সমস্যা হয়েছে। একটু পর আবার চেষ্টা করুন।'
+            : 'স্বয়ংক্রিয় মেসেজ গ্রহণ চালু করা যায়নি। অনুগ্রহ করে পেজটি পুনরায় সংযোগ দিয়ে প্রয়োজনীয় অনুমতি নিশ্চিত করুন।',
       });
       return;
     }
@@ -2505,7 +2652,9 @@ export async function createApp() {
       return;
     }
 
-    const ownedPage = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId);
+    const ownedPage = await getPageIndexForTenantWithFirestore(tenantResult.tenantId, pageId, {
+      callerCtx: buildCallerContext(authUser.rawToken),
+    });
     if (!ownedPage || ownedPage.connectionStatus === 'Disconnected') {
       res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই Facebook পেজটি সংযুক্ত পাওয়া যায়নি।' });
       return;
@@ -3856,7 +4005,9 @@ export async function createApp() {
 
     const pageIdParam = safeStr(req.body?.pageId, 128);
     if (pageIdParam && /^[a-zA-Z0-9_-]{1,128}$/.test(pageIdParam) && dbTenantCtx) {
-      const ownedPage = await getPageIndexForTenantWithFirestore(tenantRes.tenantId, pageIdParam).catch(() => null);
+      const ownedPage = await getPageIndexForTenantWithFirestore(tenantRes.tenantId, pageIdParam, {
+        callerCtx: buildCallerContext(authUser.rawToken),
+      }).catch(() => null);
       if (ownedPage && ownedPage.connectionStatus !== 'Disconnected') {
         const pageSettings = await getPageAISettingsWithFirestore(tenantRes.tenantId, pageIdParam, fsCtx).catch(() => null);
         if (pageSettings) {

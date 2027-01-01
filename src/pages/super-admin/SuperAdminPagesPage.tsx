@@ -6,6 +6,7 @@ import {
   togglePageAIKillSwitch,
   type SuperAdminPageRow,
 } from '../../services/superAdminClient';
+import { MetaChannelReadinessPanel } from '../../components/social/MetaChannelReadinessPanel';
 
 export function SuperAdminPagesPage() {
   const { user, language, showToast } = useApp();
@@ -252,6 +253,8 @@ export function SuperAdminPagesPage() {
           </form>
         </div>
       )}
+
+      <MetaChannelReadinessPanel />
     </div>
   );
 }

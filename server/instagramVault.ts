@@ -169,7 +169,7 @@ function parseDirectoryDoc(doc: Record<string, unknown>): InstagramAccountRecord
       ? doc.webhookSubscribedFields.map(String)
       : [],
     aiAgentEnabled:
-      connectionStatus === 'Connected' ? doc.aiAgentEnabled !== false : Boolean(doc.aiAgentEnabled),
+      connectionStatus === 'Connected' ? Boolean(doc.aiAgentEnabled) : false,
     connectedAt: typeof doc.connectedAt === 'string' ? doc.connectedAt : '',
     updatedAt: typeof doc.updatedAt === 'string' ? doc.updatedAt : '',
   };
@@ -192,7 +192,7 @@ export function toClientSafeInstagramAccount(entry: InstagramAccountRecord) {
     webhookSubscribed: entry.webhookSubscribed,
     webhookSubscribedFields: entry.webhookSubscribedFields,
     aiAgentEnabled:
-      entry.connectionStatus === 'Connected' ? entry.aiAgentEnabled !== false : Boolean(entry.aiAgentEnabled),
+      entry.connectionStatus === 'Connected' ? Boolean(entry.aiAgentEnabled) : false,
     connectedAt: entry.connectedAt,
     updatedAt: entry.updatedAt,
   };
@@ -672,8 +672,6 @@ export async function resolveInstagramForWebhookWithFirestore(
     connectionStatus: entry.connectionStatus,
     grantedPermissions: entry.grantedPermissions,
     aiAgentEnabled:
-      entry.connectionStatus === 'Connected'
-        ? entry.aiAgentEnabled !== false
-        : Boolean(entry.aiAgentEnabled),
+      entry.connectionStatus === 'Connected' ? Boolean(entry.aiAgentEnabled) : false,
   };
 }

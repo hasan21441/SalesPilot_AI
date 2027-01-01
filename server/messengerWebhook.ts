@@ -620,31 +620,38 @@ async function handleSingleMessagingEvent(
   const hasUnlimitedAI = isTenantUnlimitedAIActive(creditBalance);
   const minRequiredCredits = hasUnlimitedAI ? 0 : getMinimumRequiredCreditsForRule(salesRule);
 
-  if (
-    salesRule.enabled &&
-    !hasUnlimitedAI &&
-    minRequiredCredits > 0 &&
-    (!creditBalance || creditBalance.availableCredits < minRequiredCredits)
-  ) {
-    await fsPatchDoc(
-      adminCtx,
-      `tenants/${resolvedPage.tenantId}/conversations/${conv.conversationId}`,
-      {
-        aiEnabled: false,
-        pauseReason: 'insufficient_credits',
-        updatedAt: fsTimestamp(new Date().toISOString()),
-      },
-      ['aiEnabled', 'pauseReason', 'updatedAt']
-    ).catch(() => {});
-    logEvent({
-      outcome: 'ai_blocked_zero_credits',
-      tenantId: resolvedPage.tenantId,
-      pageId,
-      conversationId: conv.conversationId,
-      availableCredits: creditBalance?.availableCredits ?? 0,
-      minRequiredCredits,
-    });
-    return;
+  if (salesRule.enabled && !hasUnlimitedAI && minRequiredCredits > 0) {
+    if (!creditBalance) {
+      // Transient Firestore read failure — skip this turn without permanently locking AI off
+      logEvent({
+        outcome: 'credit_balance_read_unavailable',
+        tenantId: resolvedPage.tenantId,
+        pageId,
+        conversationId: conv.conversationId,
+      });
+      return;
+    }
+    if (creditBalance.availableCredits < minRequiredCredits) {
+      await fsPatchDoc(
+        adminCtx,
+        `tenants/${resolvedPage.tenantId}/conversations/${conv.conversationId}`,
+        {
+          aiEnabled: false,
+          pauseReason: 'insufficient_credits',
+          updatedAt: fsTimestamp(new Date().toISOString()),
+        },
+        ['aiEnabled', 'pauseReason', 'updatedAt']
+      ).catch(() => {});
+      logEvent({
+        outcome: 'ai_blocked_zero_credits',
+        tenantId: resolvedPage.tenantId,
+        pageId,
+        conversationId: conv.conversationId,
+        availableCredits: creditBalance.availableCredits,
+        minRequiredCredits,
+      });
+      return;
+    }
   }
 
   // Hydrate server-side API keys (GROQ_API_KEY, etc.) from Firestore vault on cold starts

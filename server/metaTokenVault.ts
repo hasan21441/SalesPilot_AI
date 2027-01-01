@@ -148,9 +148,7 @@ function parseDirectoryDoc(doc: Record<string, unknown>): VaultPageIndexRecord |
   if (!pageId || !tenantId) return null;
   const connectionStatus = normalizeConnectionStatus(doc.connectionStatus);
   const aiAgentEnabled =
-    connectionStatus === 'Connected'
-      ? doc.aiAgentEnabled !== false
-      : Boolean(doc.aiAgentEnabled);
+    connectionStatus === 'Connected' ? Boolean(doc.aiAgentEnabled) : false;
   return {
     pageId,
     pageName: typeof doc.pageName === 'string' ? doc.pageName : 'Facebook Page',
@@ -347,24 +345,64 @@ export function getPageIndexForTenant(tenantId: string, pageId: string): VaultPa
   return entry;
 }
 
+function isFirestoreContextLike(
+  value: unknown
+): value is ServerFirestoreContext {
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      'projectId' in value &&
+      'bearerToken' in value
+  );
+}
+
+export interface VaultFirestoreLookupOpts {
+  adminCtx?: ServerFirestoreContext | null;
+  callerCtx?: ServerFirestoreContext | null;
+}
+
 export async function getPageIndexForTenantWithFirestore(
   tenantId: string,
   pageId: string,
-  ctx?: ServerFirestoreContext | null
+  ctxOrOpts?: ServerFirestoreContext | VaultFirestoreLookupOpts | null
 ): Promise<VaultPageIndexRecord | null> {
   const local = getPageIndexForTenant(tenantId, pageId);
   if (local) return local;
 
-  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
-  if (!adminCtx) return null;
+  const opts: VaultFirestoreLookupOpts = isFirestoreContextLike(ctxOrOpts)
+    ? { adminCtx: ctxOrOpts }
+    : ctxOrOpts || {};
 
-  const dirDoc = await fsGetDoc(adminCtx, `facebookPageDirectory/${sanitizeDocId(pageId)}`).catch(
-    () => null
-  );
-  if (!dirDoc) return null;
-  const parsed = parseDirectoryDoc(dirDoc);
-  if (!parsed || parsed.tenantId !== tenantId) return null;
-  return parsed;
+  const adminCtx = opts.adminCtx ?? (await getAdminContext().catch(() => null));
+  if (adminCtx) {
+    const dirDoc = await fsGetDoc(adminCtx, `facebookPageDirectory/${sanitizeDocId(pageId)}`).catch(
+      () => null
+    );
+    if (dirDoc) {
+      const parsed = parseDirectoryDoc(dirDoc);
+      if (parsed && parsed.tenantId === tenantId) return parsed;
+    }
+  }
+
+  // Fallback for authenticated merchant requests when Admin SDK is unavailable or cold-started
+  if (opts.callerCtx) {
+    const safeTenantId = sanitizeDocId(tenantId);
+    const safePageId = sanitizeDocId(pageId);
+    const pageDoc = await fsGetDoc(
+      opts.callerCtx,
+      `tenants/${safeTenantId}/facebookPages/${safePageId}`
+    ).catch(() => null);
+    if (pageDoc) {
+      const parsed = parseDirectoryDoc({
+        ...pageDoc,
+        pageId: pageDoc.pageId || pageId,
+        tenantId: pageDoc.tenantId || tenantId,
+      });
+      if (parsed && parsed.tenantId === tenantId) return parsed;
+    }
+  }
+
+  return null;
 }
 
 export function listSafePagesForTenant(tenantId: string): VaultPageIndexRecord[] {
@@ -516,13 +554,20 @@ export async function updatePageValidationRecordWithFirestore(
       | 'aiAgentEnabled'
     >
   >,
-  ctx?: ServerFirestoreContext | null
+  ctxOrOpts?: ServerFirestoreContext | VaultFirestoreLookupOpts | null
 ): Promise<VaultPageIndexRecord | null> {
-  let updated = updatePageValidationRecord(tenantId, pageId, patch);
-  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+  const opts: VaultFirestoreLookupOpts = isFirestoreContextLike(ctxOrOpts)
+    ? { adminCtx: ctxOrOpts }
+    : ctxOrOpts || {};
 
-  if (!updated && adminCtx) {
-    const dirEntry = await getPageIndexForTenantWithFirestore(tenantId, pageId, adminCtx);
+  let updated = updatePageValidationRecord(tenantId, pageId, patch);
+  const adminCtx = opts.adminCtx ?? (await getAdminContext().catch(() => null));
+
+  if (!updated && (adminCtx || opts.callerCtx)) {
+    const dirEntry = await getPageIndexForTenantWithFirestore(tenantId, pageId, {
+      adminCtx,
+      callerCtx: opts.callerCtx,
+    });
     if (dirEntry) {
       const nextStatus = patch.connectionStatus ?? dirEntry.connectionStatus;
       updated = {
@@ -779,8 +824,12 @@ export function disconnectPageTokenForTenant(
 export async function disconnectPageTokenWithFirestore(
   tenantId: string,
   pageId: string,
-  ctx?: ServerFirestoreContext | null
+  ctxOrOpts?: ServerFirestoreContext | VaultFirestoreLookupOpts | null
 ): Promise<VaultPageIndexRecord | null> {
+  const opts: VaultFirestoreLookupOpts = isFirestoreContextLike(ctxOrOpts)
+    ? { adminCtx: ctxOrOpts }
+    : ctxOrOpts || {};
+
   const vault = readVault();
   const existingLocal = vault.pageIndex[pageId];
   let previousSecretReference =
@@ -789,10 +838,13 @@ export async function disconnectPageTokenWithFirestore(
       : '';
 
   let updated = disconnectPageTokenForTenant(tenantId, pageId);
-  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+  const adminCtx = opts.adminCtx ?? (await getAdminContext().catch(() => null));
 
-  if (!updated && adminCtx) {
-    const dirEntry = await getPageIndexForTenantWithFirestore(tenantId, pageId, adminCtx);
+  if (!updated && (adminCtx || opts.callerCtx)) {
+    const dirEntry = await getPageIndexForTenantWithFirestore(tenantId, pageId, {
+      adminCtx,
+      callerCtx: opts.callerCtx,
+    });
     if (dirEntry) {
       previousSecretReference = dirEntry.tokenSecretReference;
       const nowIso = new Date().toISOString();
@@ -840,7 +892,7 @@ export function resolvePageForWebhook(pageId: string): WebhookResolvedPage | nul
     tokenSecretReference: entry.tokenSecretReference,
     connectionStatus: entry.connectionStatus,
     aiAgentEnabled:
-      entry.connectionStatus === 'Connected' ? entry.aiAgentEnabled !== false : Boolean(entry.aiAgentEnabled),
+      entry.connectionStatus === 'Connected' ? Boolean(entry.aiAgentEnabled) : false,
     getDecryptedAccessToken: () => getDecryptedPageTokenForTenant(entry.tenantId, entry.pageId),
   };
 }
@@ -921,7 +973,7 @@ export function listAllSafePagesForSuperAdmin(): Array<{
       tokenExpiresAt: entry.tokenExpiresAt,
       lastTokenValidationAt: entry.lastTokenValidationAt,
       aiAgentEnabled:
-        entry.connectionStatus === 'Connected' ? entry.aiAgentEnabled !== false : Boolean(entry.aiAgentEnabled),
+        entry.connectionStatus === 'Connected' ? Boolean(entry.aiAgentEnabled) : false,
       connectedAt: entry.connectedAt,
       updatedAt: entry.updatedAt,
     }))
