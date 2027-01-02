@@ -63,6 +63,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
     refreshAuthUser,
     signOutUser,
     conversations,
+    orders,
   } = useApp();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
@@ -95,6 +96,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
   }, [darkMode]);
 
   const unreadTotal = conversations.reduce((sum, c) => sum + c.unreadCount, 0);
+  const pendingOrdersCount = orders.filter((o) => o.status === 'Pending').length;
 
   const toggleSidebarCollapsed = () => {
     setSidebarCollapsed((prev) => {
@@ -117,7 +119,13 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
       icon: MessageSquare,
       badge: unreadTotal > 0 ? unreadTotal : undefined,
     },
-    { path: '/dashboard/orders', labelBn: 'অর্ডার', labelEn: 'Orders', icon: ShoppingBag },
+    {
+      path: '/dashboard/orders',
+      labelBn: 'অর্ডার',
+      labelEn: 'Orders',
+      icon: ShoppingBag,
+      badge: pendingOrdersCount > 0 ? pendingOrdersCount : undefined,
+    },
     { path: '/dashboard/leads', labelBn: 'লিডস ও CRM', labelEn: 'Leads & CRM', icon: Users },
     {
       path: '/dashboard/products',

@@ -1100,9 +1100,8 @@ export async function generateGroqMessengerReply(params: {
               ? rawArgs.reason.trim().slice(0, 200)
               : 'Customer requested human representative';
           const pauseMinutes = salesControl.humanHandoffSettings.pauseMinutes || 30;
-          const pauseMs = pauseMinutes * 60 * 1000;
           const nowIso = new Date().toISOString();
-          const takeoverUntilIso = new Date(Date.now() + pauseMs).toISOString();
+          const takeoverUntilIso = '';
           const tid = sanitizeDocId(params.tenantContext.tenantId);
           const cid = sanitizeDocId(params.conversationId);
 
@@ -1131,10 +1130,10 @@ export async function generateGroqMessengerReply(params: {
           toolOutput = {
             ok: true,
             transferred: true,
-            pauseMinutes,
-            humanTakeoverUntil: takeoverUntilIso,
+            pauseMinutes: 0,
+            humanTakeoverUntil: '',
             reason,
-            message: `Conversation AI paused for ${pauseMinutes} minutes and escalated to human team.`,
+            message: 'Conversation AI paused and escalated to human team until manually re-enabled.',
           };
         } else {
           toolOutput = { ok: false, errorCode: 'UNKNOWN_TOOL' };

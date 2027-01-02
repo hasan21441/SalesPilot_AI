@@ -360,6 +360,7 @@ service cloud.firestore {
         && data.pauseReason in ['', 'human_takeover', 'manual_pause', 'global_disabled', 'insufficient_credits']
         && data.humanTakeoverUntil is string && data.humanTakeoverUntil.size() <= 64
         && data.lastHumanReplyAt is string && data.lastHumanReplyAt.size() <= 64
+        && (!('lastCustomerMessageAt' in data) || (data.lastCustomerMessageAt is string && data.lastCustomerMessageAt.size() <= 64))
         && data.lastMessageText is string && data.lastMessageText.size() <= 300
         && data.lastMessageSender in ['customer', 'ai', 'human']
         && data.lastMessageAt is timestamp

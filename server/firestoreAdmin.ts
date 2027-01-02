@@ -34,6 +34,7 @@ export interface ServerProduct {
   sku: string;
   deliveryChargeInside: number;
   deliveryChargeOutside: number;
+  imageUrl?: string;
   isActive: boolean;
 }
 
@@ -101,6 +102,7 @@ export interface ServerConversation {
   lastMessageText: string;
   lastMessageSender: 'customer' | 'ai' | 'human';
   lastMessageAt: string;
+  lastCustomerMessageAt?: string;
   unreadCount: number;
   createdAt: string;
   updatedAt: string;
@@ -594,6 +596,9 @@ export async function loadTenantAIContext(
         stockStatusRaw === 'low_stock' || stockStatusRaw === 'out_of_stock'
           ? stockStatusRaw
           : 'in_stock';
+      const rawImgList = Array.isArray(p.productImages) ? p.productImages : [];
+      const firstImg = typeof rawImgList[0] === 'string' ? rawImgList[0].trim() : '';
+      const imageUrl = (firstImg || asStr(p.imageUrl, '')).slice(0, 500) || undefined;
       return {
         productId: sanitizeDocId(asStr(p.productId || p.__id)),
         tenantId: tid,
@@ -614,6 +619,7 @@ export async function loadTenantAIContext(
           0,
           asNum(p.deliveryChargeOutside, delivery.outsideDhakaCharge)
         ),
+        ...(imageUrl ? { imageUrl } : {}),
         isActive: true,
       };
     });
@@ -799,6 +805,7 @@ export async function getOrCreateServerConversation(
         (asStr(existing.lastMessageSender, 'customer') as ServerConversation['lastMessageSender']) ||
         'customer',
       lastMessageAt: asStr(existing.lastMessageAt, ''),
+      lastCustomerMessageAt: asStr(existing.lastCustomerMessageAt, ''),
       unreadCount: Math.max(0, Math.round(asNum(existing.unreadCount, 0))),
       createdAt: asStr(existing.createdAt, new Date().toISOString()),
       updatedAt: asStr(existing.updatedAt, new Date().toISOString()),
@@ -821,6 +828,7 @@ export async function getOrCreateServerConversation(
     pauseReason: '',
     humanTakeoverUntil: '',
     lastHumanReplyAt: '',
+    lastCustomerMessageAt: '',
     lastMessageText: '',
     lastMessageSender: 'customer',
     lastMessageAt: fsTimestamp(nowIso),
@@ -843,6 +851,7 @@ export async function getOrCreateServerConversation(
     pauseReason: '',
     humanTakeoverUntil: '',
     lastHumanReplyAt: '',
+    lastCustomerMessageAt: '',
     lastMessageText: '',
     lastMessageSender: 'customer',
     lastMessageAt: nowIso,

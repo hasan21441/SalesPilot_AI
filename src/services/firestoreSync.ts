@@ -6,6 +6,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -156,80 +157,7 @@ export async function loadTenantWorkspace(uid: string): Promise<{
     });
 
     oSnap.forEach((docSnap) => {
-      const d = docSnap.data();
-      const rawStatus = String(d.status || d.orderStatus || 'Pending');
-      const normalizedStatus = (
-        rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1).toLowerCase()
-      ) as OrderRecord['status'];
-      const validStatuses: OrderRecord['status'][] = [
-        'Pending',
-        'Confirmed',
-        'Processing',
-        'Shipped',
-        'Delivered',
-        'Cancelled',
-      ];
-      orders.push({
-        id: docSnap.id,
-        tenantId: d.tenantId,
-        orderNumber: d.orderNumber || d.orderId || docSnap.id.slice(-6),
-        customerName: d.customerName || 'Customer',
-        phone: d.phone || d.customerPhone || '',
-        address: d.address || d.customerAddress || '',
-        productSummary: d.productSummary || 'Order Item',
-        quantity: Number(d.quantity) || 1,
-        deliveryCharge: Number(d.deliveryCharge) || 0,
-        totalAmount: Number(d.totalAmount) || 0,
-        status: validStatuses.includes(normalizedStatus) ? normalizedStatus : 'Pending',
-        channel: d.channel || 'facebook',
-        dateLabel: d.dateLabel || 'আজ',
-        createdAt:
-          d.createdAtDate ||
-          d.createdAt?.toDate?.()?.toISOString?.()?.slice(0, 10) ||
-          new Date().toISOString().slice(0, 10),
-        edited: Boolean(d.edited),
-        source: d.source === 'messenger_ai' ? 'messenger_ai' : 'manual',
-        conversationId: typeof d.conversationId === 'string' ? d.conversationId : undefined,
-        pageId: typeof d.pageId === 'string' ? d.pageId : undefined,
-        deliveryArea:
-          d.deliveryArea === 'inside_dhaka' || d.deliveryArea === 'outside_dhaka'
-            ? d.deliveryArea
-            : undefined,
-        subtotal: typeof d.subtotal === 'number' ? d.subtotal : undefined,
-        paymentMethod:
-          d.paymentMethod === 'cod' ||
-          d.paymentMethod === 'bkash' ||
-          d.paymentMethod === 'nagad' ||
-          d.paymentMethod === 'bank_transfer' ||
-          d.paymentMethod === 'other'
-            ? d.paymentMethod
-            : undefined,
-        customerNote: typeof d.customerNote === 'string' ? d.customerNote : undefined,
-        items: Array.isArray(d.items) ? d.items : undefined,
-        courierProvider: typeof d.courierProvider === 'string' ? d.courierProvider : undefined,
-        courierBookingStatus:
-          d.courierBookingStatus === 'pending' ||
-          d.courierBookingStatus === 'booked' ||
-          d.courierBookingStatus === 'failed' ||
-          d.courierBookingStatus === 'cancelled' ||
-          d.courierBookingStatus === 'not_booked'
-            ? d.courierBookingStatus
-            : undefined,
-        courierConsignmentId:
-          typeof d.courierConsignmentId === 'string' ? d.courierConsignmentId : undefined,
-        courierTrackingCode:
-          typeof d.courierTrackingCode === 'string' ? d.courierTrackingCode : undefined,
-        courierTrackingUrl:
-          typeof d.courierTrackingUrl === 'string' ? d.courierTrackingUrl : undefined,
-        courierBookedAt: typeof d.courierBookedAt === 'string' ? d.courierBookedAt : undefined,
-        courierResponseReference:
-          typeof d.courierResponseReference === 'string' ? d.courierResponseReference : undefined,
-        courierDeliveryStatus:
-          typeof d.courierDeliveryStatus === 'string' ? d.courierDeliveryStatus : undefined,
-        courierLastTrackingAt:
-          typeof d.courierLastTrackingAt === 'string' ? d.courierLastTrackingAt : undefined,
-        courierLastError: typeof d.courierLastError === 'string' ? d.courierLastError : undefined,
-      });
+      orders.push(mapOrderRecordDoc(docSnap.id, docSnap.data()));
     });
 
     cSnap.forEach((docSnap) => {
@@ -547,4 +475,135 @@ export async function removeAdminFromFirestore(adminUid: string): Promise<void> 
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+function getOrderSortMs(d: Record<string, unknown>): number {
+  const ts = d.createdAt as { toDate?: () => Date } | string | undefined;
+  if (ts && typeof ts === 'object' && typeof ts.toDate === 'function') {
+    return ts.toDate().getTime();
+  }
+  if (typeof ts === 'string') {
+    const parsed = Date.parse(ts);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (typeof d.createdAtDate === 'string') {
+    const parsed = Date.parse(d.createdAtDate);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return 0;
+}
+
+export function mapOrderRecordDoc(docId: string, d: Record<string, unknown>): OrderRecord {
+  const rawStatus = String(d.status || d.orderStatus || 'Pending');
+  const normalizedStatus = (
+    rawStatus.charAt(0).toUpperCase() + rawStatus.slice(1).toLowerCase()
+  ) as OrderRecord['status'];
+  const validStatuses: OrderRecord['status'][] = [
+    'Pending',
+    'Confirmed',
+    'Processing',
+    'Shipped',
+    'Delivered',
+    'Cancelled',
+  ];
+  const createdAtTs = d.createdAt as { toDate?: () => Date } | undefined;
+  return {
+    id: docId,
+    tenantId: String(d.tenantId || ''),
+    orderNumber: String(d.orderNumber || d.orderId || docId.slice(-6)),
+    customerName: String(d.customerName || 'Customer'),
+    phone: String(d.phone || d.customerPhone || ''),
+    address: String(d.address || d.customerAddress || ''),
+    productSummary: String(d.productSummary || 'Order Item'),
+    quantity: Number(d.quantity) || 1,
+    deliveryCharge: Number(d.deliveryCharge) || 0,
+    totalAmount: Number(d.totalAmount) || 0,
+    status: validStatuses.includes(normalizedStatus) ? normalizedStatus : 'Pending',
+    channel: (d.channel as OrderRecord['channel']) || 'facebook',
+    dateLabel: String(d.dateLabel || 'আজ'),
+    createdAt:
+      (typeof d.createdAtDate === 'string' && d.createdAtDate) ||
+      createdAtTs?.toDate?.()?.toISOString?.()?.slice(0, 10) ||
+      new Date().toISOString().slice(0, 10),
+    edited: Boolean(d.edited),
+    source: d.source === 'messenger_ai' ? 'messenger_ai' : 'manual',
+    conversationId: typeof d.conversationId === 'string' ? d.conversationId : undefined,
+    pageId: typeof d.pageId === 'string' ? d.pageId : undefined,
+    deliveryArea:
+      d.deliveryArea === 'inside_dhaka' || d.deliveryArea === 'outside_dhaka'
+        ? d.deliveryArea
+        : undefined,
+    subtotal: typeof d.subtotal === 'number' ? d.subtotal : undefined,
+    paymentMethod:
+      d.paymentMethod === 'cod' ||
+      d.paymentMethod === 'bkash' ||
+      d.paymentMethod === 'nagad' ||
+      d.paymentMethod === 'bank_transfer' ||
+      d.paymentMethod === 'other'
+        ? d.paymentMethod
+        : undefined,
+    customerNote: typeof d.customerNote === 'string' ? d.customerNote : undefined,
+    items: Array.isArray(d.items) ? (d.items as OrderRecord['items']) : undefined,
+    courierProvider: typeof d.courierProvider === 'string' ? d.courierProvider : undefined,
+    courierBookingStatus:
+      d.courierBookingStatus === 'pending' ||
+      d.courierBookingStatus === 'booked' ||
+      d.courierBookingStatus === 'failed' ||
+      d.courierBookingStatus === 'cancelled' ||
+      d.courierBookingStatus === 'not_booked'
+        ? d.courierBookingStatus
+        : undefined,
+    courierConsignmentId:
+      typeof d.courierConsignmentId === 'string' ? d.courierConsignmentId : undefined,
+    courierTrackingCode:
+      typeof d.courierTrackingCode === 'string' ? d.courierTrackingCode : undefined,
+    courierTrackingUrl:
+      typeof d.courierTrackingUrl === 'string' ? d.courierTrackingUrl : undefined,
+    courierBookedAt: typeof d.courierBookedAt === 'string' ? d.courierBookedAt : undefined,
+    courierResponseReference:
+      typeof d.courierResponseReference === 'string' ? d.courierResponseReference : undefined,
+    courierDeliveryStatus:
+      typeof d.courierDeliveryStatus === 'string' ? d.courierDeliveryStatus : undefined,
+    courierLastTrackingAt:
+      typeof d.courierLastTrackingAt === 'string' ? d.courierLastTrackingAt : undefined,
+    courierLastError: typeof d.courierLastError === 'string' ? d.courierLastError : undefined,
+  };
+}
+
+export function subscribeTenantOrders(
+  uid: string,
+  onOrders: (orders: OrderRecord[]) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const safeUid = safeId(uid);
+  const path = `tenants/${safeUid}/orders`;
+  const q = query(
+    collection(db, 'tenants', safeUid, 'orders'),
+    where('ownerId', '==', safeUid),
+    limit(60)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: Array<{ order: OrderRecord; sortMs: number }> = [];
+      snap.forEach((docSnap) => {
+        const d = docSnap.data();
+        items.push({
+          order: mapOrderRecordDoc(docSnap.id, d),
+          sortMs: getOrderSortMs(d),
+        });
+      });
+      items.sort((a, b) => b.sortMs - a.sortMs);
+      onOrders(items.map((x) => x.order));
+    },
+    (error) => {
+      if (onError) onError(error);
+      try {
+        handleFirestoreError(error, OperationType.LIST, path);
+      } catch {
+        // Surfaced via onError
+      }
+    }
+  );
+}
+
 

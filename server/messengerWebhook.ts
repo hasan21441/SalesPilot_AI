@@ -67,7 +67,8 @@ import {
  * - Raw-body X-Hub-Signature-256 HMAC-SHA256 validation (timingSafeEqual)
  * - Deduplication (bounded in-memory TTL cache + Firestore persistence)
  * - Tenant isolation resolved strictly via recipient Page ID
- * - 30-minute conversation-specific Human Takeover (dashboard or Facebook native replies)
+ * - Sticky conversation-specific Human Handover (dashboard or Facebook native replies pause AI until re-enabled)
+ * - Meta 24-hour standard messaging window guard
  * - Structured sanitized logging (never logs secrets, tokens, or raw PII)
  */
 
@@ -107,7 +108,8 @@ export function claimInMemoryEvent(eventKey: string, nowMs = Date.now()): boolea
 }
 
 /**
- * Pure helper evaluating 30-minute Human Takeover state.
+ * Pure helper evaluating sticky Human Handover state.
+ * Once human takeover is active, AI never auto-resumes until explicitly re-enabled by the merchant.
  */
 export function evaluateHumanTakeover(
   conv: {
@@ -131,11 +133,13 @@ export function evaluateHumanTakeover(
     if (Number.isFinite(parsed)) untilMs = parsed;
   }
 
-  if (untilMs > nowMs) {
+  const isExplicitHumanPause = conv.aiEnabled === false && conv.pauseReason === 'human_takeover';
+
+  if (isExplicitHumanPause || untilMs > nowMs) {
     return {
       takeoverActive: true,
       takeoverExpired: false,
-      remainingMinutes: Math.max(1, Math.ceil((untilMs - nowMs) / 60_000)),
+      remainingMinutes: untilMs > nowMs ? Math.max(1, Math.ceil((untilMs - nowMs) / 60_000)) : 0,
       shouldResumeAI: false,
     };
   }
@@ -145,7 +149,7 @@ export function evaluateHumanTakeover(
     takeoverActive: false,
     takeoverExpired: wasTakeover,
     remainingMinutes: 0,
-    shouldResumeAI: wasTakeover && conv.aiEnabled === false && conv.pauseReason !== 'manual_pause',
+    shouldResumeAI: false,
   };
 }
 
@@ -412,7 +416,7 @@ async function handleSingleMessagingEvent(
     }
 
     const nowIso = new Date().toISOString();
-    const takeoverUntilIso = new Date(Date.now() + HUMAN_TAKEOVER_DURATION_MS).toISOString();
+    const takeoverUntilIso = '';
     const conv = await getOrCreateServerConversation(adminCtx, {
       tenantId: resolvedPage.tenantId,
       pageId,
@@ -463,7 +467,7 @@ async function handleSingleMessagingEvent(
     );
 
     logEvent({
-      outcome: 'manual_echo_takeover_30m',
+      outcome: 'manual_echo_takeover_paused',
       tenantId: resolvedPage.tenantId,
       pageId,
       conversationId: conv.conversationId,
@@ -528,6 +532,16 @@ async function handleSingleMessagingEvent(
   });
 
   const nowIso = new Date().toISOString();
+  const rawEventTs =
+    typeof event.timestamp === 'number' && Number.isFinite(event.timestamp) && event.timestamp > 0
+      ? event.timestamp < 1e12
+        ? event.timestamp * 1000
+        : event.timestamp
+      : Date.now();
+  const customerMsgMs = Math.min(Date.now(), rawEventTs);
+  const customerMsgIso = new Date(customerMsgMs).toISOString();
+  const outside24hWindow = Date.now() - customerMsgMs > 24 * 60 * 60 * 1000;
+
   await saveServerConversationMessage(adminCtx, {
     tenantId: resolvedPage.tenantId,
     conversationId: conv.conversationId,
@@ -541,29 +555,15 @@ async function handleSingleMessagingEvent(
     timestamp: nowIso,
   });
 
-  // Evaluate 30-min Human Takeover expiration
+  // Evaluate sticky Human Takeover state (never auto-resumes until explicitly re-enabled)
   const takeover = evaluateHumanTakeover(conv);
-  let effectiveConvAIEnabled = conv.aiEnabled;
-
-  if (takeover.shouldResumeAI && tenantContext.personality.aiEnabled) {
-    effectiveConvAIEnabled = true;
-    await fsPatchDoc(
-      adminCtx,
-      `tenants/${resolvedPage.tenantId}/conversations/${conv.conversationId}`,
-      {
-        aiEnabled: true,
-        pauseReason: '',
-        humanTakeoverUntil: '',
-        updatedAt: fsTimestamp(nowIso),
-      },
-      ['aiEnabled', 'pauseReason', 'humanTakeoverUntil', 'updatedAt']
-    );
-  }
+  const effectiveConvAIEnabled = conv.aiEnabled;
 
   await fsPatchDoc(
     adminCtx,
     `tenants/${resolvedPage.tenantId}/conversations/${conv.conversationId}`,
     {
+      lastCustomerMessageAt: customerMsgIso,
       lastMessageText: incomingText.slice(0, 240),
       lastMessageSender: 'customer',
       lastMessageAt: fsTimestamp(nowIso),
@@ -573,6 +573,7 @@ async function handleSingleMessagingEvent(
       ...(profile.profilePic ? { customerProfilePic: profile.profilePic } : {}),
     },
     [
+      'lastCustomerMessageAt',
       'lastMessageText',
       'lastMessageSender',
       'lastMessageAt',
@@ -582,6 +583,17 @@ async function handleSingleMessagingEvent(
       ...(profile.profilePic ? ['customerProfilePic'] : []),
     ]
   );
+
+  // Meta 24-hour messaging window policy compliance guard
+  if (outside24hWindow) {
+    logEvent({
+      outcome: 'outside_24h_window_skipped',
+      tenantId: resolvedPage.tenantId,
+      pageId,
+      conversationId: conv.conversationId,
+    });
+    return;
+  }
 
   // AI Control Gate: Check global tenant AI, per-page AI, conversation AI, and human takeover
   if (!tenantContext.personality.aiEnabled) {

@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Bot,
   Clock,
+  Coins,
   Globe,
   Headphones,
   Loader2,
@@ -32,9 +33,11 @@ import {
 import { useApp } from '../context/AppContext';
 import { generateLiveAIReply } from '../services/aiClient';
 import {
-  listLiveConversationMessages,
   listLiveConversations,
+  markConversationRead,
   sendManualMessengerReply,
+  subscribeLiveConversationMessages,
+  subscribeLiveConversations,
   toggleConversationAI,
   type LiveMessengerConversation,
   type LiveMessengerMessage,
@@ -55,9 +58,11 @@ interface EnrichedChatMessage extends ChatMessage {
 
 interface EnrichedThread extends ConversationThread {
   livePageId?: string;
+  customerProfilePic?: string;
   aiEnabled?: boolean;
   pauseReason?: '' | 'human_takeover' | 'manual_pause' | 'global_disabled' | 'insufficient_credits';
   humanTakeoverUntil?: string;
+  lastCustomerMessageAt?: string;
   liveMessages?: EnrichedChatMessage[];
 }
 
@@ -75,14 +80,35 @@ function formatTimeBn(iso: string): string {
   return d.toLocaleTimeString('bn-BD', { hour: '2-digit', minute: '2-digit' });
 }
 
-function formatTakeoverCountdown(untilIso: string | undefined, nowMs: number): string | null {
-  if (!untilIso) return null;
-  const untilMs = Date.parse(untilIso);
-  if (!Number.isFinite(untilMs) || untilMs <= nowMs) return null;
-  const diffSec = Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
-  const mins = Math.floor(diffSec / 60);
-  const secs = diffSec % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+function CustomerAvatar({
+  src,
+  initials,
+  colorClass,
+  sizeClass,
+}: {
+  src?: string;
+  initials: string;
+  colorClass: string;
+  sizeClass: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (src && !failed) {
+    return (
+      <img
+        src={src}
+        alt={initials}
+        onError={() => setFailed(true)}
+        className={`${sizeClass} rounded-full object-cover shrink-0 border border-gray-200`}
+      />
+    );
+  }
+  return (
+    <div
+      className={`${sizeClass} rounded-full text-white font-bold flex items-center justify-center shrink-0 ${colorClass}`}
+    >
+      {initials}
+    </div>
+  );
 }
 
 export function ConversationsView() {
@@ -122,7 +148,7 @@ export function ConversationsView() {
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 60_000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -151,57 +177,54 @@ export function ConversationsView() {
   }, [user, isCloudSynced]);
 
   useEffect(() => {
-    if (isLiveMode && user) {
-      void refreshLiveConversations();
-      void fetchInstagramAccountsStatus(user)
-        .then((res) => setInstagramAccounts(res.accounts || []))
-        .catch(() => setInstagramAccounts([]));
-    } else {
+    if (!isLiveMode || !user) {
       setLiveConversations([]);
       setLiveMessagesMap({});
       setInstagramAccounts([]);
       setSelectedId(conversations[0]?.id || '');
+      return;
     }
-  }, [isLiveMode, user?.uid, refreshLiveConversations]);
 
-  // Silent 12s auto-refresh + window focus sync in live mode
-  useEffect(() => {
-    if (!isLiveMode || !user) return;
-    const poll = () => {
-      void refreshLiveConversations({ silent: true });
-      if (selectedId) {
-        void listLiveConversationMessages(user.uid, selectedId)
-          .then((msgs) => {
-            setLiveMessagesMap((prev) => ({ ...prev, [selectedId]: msgs }));
-          })
-          .catch(() => {});
+    setLoadingLive(true);
+    setLiveError('');
+    void fetchInstagramAccountsStatus(user)
+      .then((res) => setInstagramAccounts(res.accounts || []))
+      .catch(() => setInstagramAccounts([]));
+
+    const unsub = subscribeLiveConversations(
+      user.uid,
+      (list) => {
+        setLiveConversations(list);
+        setLoadingLive(false);
+        setLiveError('');
+        setSelectedId((prev) => {
+          if (prev && list.some((c) => c.conversationId === prev)) return prev;
+          return list[0]?.conversationId || '';
+        });
+      },
+      () => {
+        setLoadingLive(false);
+        setLiveError('Messenger কথোপকথন লোড করা যায়নি। আবার চেষ্টা করুন।');
       }
-    };
-    const interval = window.setInterval(poll, 12000);
-    const onFocus = () => poll();
-    window.addEventListener('focus', onFocus);
-    return () => {
-      window.clearInterval(interval);
-      window.removeEventListener('focus', onFocus);
-    };
-  }, [isLiveMode, user, selectedId, refreshLiveConversations]);
+    );
+
+    return () => unsub();
+  }, [isLiveMode, user?.uid]);
 
   useEffect(() => {
     if (!isLiveMode || !user || !selectedId) return;
-    let active = true;
-    void listLiveConversationMessages(user.uid, selectedId)
-      .then((msgs) => {
-        if (active) {
-          setLiveMessagesMap((prev) => ({ ...prev, [selectedId]: msgs }));
-        }
-      })
-      .catch(() => {
+    const unsub = subscribeLiveConversationMessages(
+      user.uid,
+      selectedId,
+      (msgs) => {
+        setLiveMessagesMap((prev) => ({ ...prev, [selectedId]: msgs }));
+      },
+      () => {
         // Keep existing cached messages
-      });
-    return () => {
-      active = false;
-    };
-  }, [isLiveMode, user, selectedId]);
+      }
+    );
+    return () => unsub();
+  }, [isLiveMode, user?.uid, selectedId]);
 
   const pageMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -244,9 +267,7 @@ export function ConversationsView() {
     }
     return liveConversations.map((c) => {
       const msgs = liveMessagesMap[c.conversationId] || [];
-      const countdown = formatTakeoverCountdown(c.humanTakeoverUntil, nowMs);
-      const isTakeover = Boolean(countdown);
-      const isPaused = !c.aiEnabled || isTakeover;
+      const isPaused = !c.aiEnabled || c.pauseReason === 'human_takeover';
       const isIg = c.channel === 'instagram';
       const resolvedPageName =
         pageMap.get(c.pageId) ||
@@ -259,6 +280,7 @@ export function ConversationsView() {
         id: c.conversationId,
         tenantId: c.tenantId,
         customerName: c.customerName,
+        customerProfilePic: c.customerProfilePic,
         avatarInitials: getInitials(c.customerName),
         avatarColor: isIg ? 'bg-[#C13584]' : 'bg-[#1877F2]',
         phone: c.phone || 'এখনো পাওয়া যায়নি',
@@ -293,9 +315,10 @@ export function ConversationsView() {
         aiEnabled: c.aiEnabled,
         pauseReason: c.pauseReason,
         humanTakeoverUntil: c.humanTakeoverUntil,
+        lastCustomerMessageAt: c.lastCustomerMessageAt,
       };
     });
-  }, [isLiveMode, conversations, liveConversations, liveMessagesMap, nowMs, pageMap]);
+  }, [isLiveMode, conversations, liveConversations, liveMessagesMap, pageMap]);
 
   const filtered = useMemo(() => {
     return effectiveConversations.filter((c) => {
@@ -320,16 +343,19 @@ export function ConversationsView() {
   const activeThread =
     effectiveConversations.find((c) => c.id === selectedId) || filtered[0] || effectiveConversations[0];
 
-  const activeCountdown = formatTakeoverCountdown(activeThread?.humanTakeoverUntil, nowMs);
   const activeMessageCount = (activeThread?.liveMessages || activeThread?.messages || []).length;
 
   const isOutside24hWindow = useMemo(() => {
-    if (!isLiveMode || !activeThread?.liveMessages?.length) return false;
-    const lastCustomer = [...activeThread.liveMessages]
-      .reverse()
-      .find((m) => m.sender === 'customer' && m.timestampIso);
-    if (!lastCustomer?.timestampIso) return false;
-    const ts = Date.parse(lastCustomer.timestampIso);
+    if (!isLiveMode || !activeThread) return false;
+    let lastCustIso = activeThread.lastCustomerMessageAt || '';
+    if (!lastCustIso && activeThread.liveMessages?.length) {
+      const lastCustomer = [...activeThread.liveMessages]
+        .reverse()
+        .find((m) => m.sender === 'customer' && m.timestampIso);
+      lastCustIso = lastCustomer?.timestampIso || '';
+    }
+    if (!lastCustIso) return false;
+    const ts = Date.parse(lastCustIso);
     if (!Number.isFinite(ts)) return false;
     return nowMs - ts > 24 * 60 * 60 * 1000;
   }, [isLiveMode, activeThread, nowMs]);
@@ -337,6 +363,16 @@ export function ConversationsView() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [activeThread?.id, activeMessageCount, aiDrafting]);
+
+  const orderCountByConversation = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const o of orders) {
+      if (o.conversationId) {
+        map.set(o.conversationId, (map.get(o.conversationId) || 0) + 1);
+      }
+    }
+    return map;
+  }, [orders]);
 
   const matchingOrders = useMemo(() => {
     if (!activeThread) return [];
@@ -360,6 +396,14 @@ export function ConversationsView() {
       setConversations((prev) =>
         prev.map((c) => (c.id === id && c.unreadCount > 0 ? { ...c, unreadCount: 0 } : c))
       );
+      return;
+    }
+    const target = liveConversations.find((c) => c.conversationId === id);
+    if (target && target.unreadCount > 0) {
+      setLiveConversations((prev) =>
+        prev.map((c) => (c.conversationId === id ? { ...c, unreadCount: 0 } : c))
+      );
+      void markConversationRead(id).catch(() => {});
     }
   };
 
@@ -462,8 +506,8 @@ export function ConversationsView() {
       setReplyDraft('');
       showToast(
         activeThread.channel === 'instagram'
-          ? 'মেসেজ Instagram DM-এ পাঠানো হয়েছে — ৩০ মিনিটের Human Takeover চালু হয়েছে।'
-          : 'মেসেজ Messenger-এ পাঠানো হয়েছে — ৩০ মিনিটের Human Takeover চালু হয়েছে।'
+          ? 'মেসেজ Instagram DM-এ পাঠানো হয়েছে — হিউম্যান মোড চালু (AI পজড)।'
+          : 'মেসেজ Messenger-এ পাঠানো হয়েছে — হিউম্যান মোড চালু (AI পজড)।'
       );
     } catch (err) {
       showToast(
@@ -722,7 +766,7 @@ export function ConversationsView() {
             ) : (
               filtered.map((conv) => {
                 const selected = conv.id === activeThread?.id;
-                const convCountdown = formatTakeoverCountdown(conv.humanTakeoverUntil, nowMs);
+                const linkedOrderCount = orderCountByConversation.get(conv.id) || 0;
                 return (
                   <button
                     key={conv.id}
@@ -732,15 +776,25 @@ export function ConversationsView() {
                       selected ? 'bg-[#F3F4F6]' : 'hover:bg-gray-50'
                     }`}
                   >
-                    <div
-                      className={`w-11 h-11 rounded-full text-white text-sm font-bold flex items-center justify-center shrink-0 ${conv.avatarColor}`}
-                    >
-                      {conv.avatarInitials}
-                    </div>
+                    <CustomerAvatar
+                      src={conv.customerProfilePic}
+                      initials={conv.avatarInitials}
+                      colorClass={conv.avatarColor}
+                      sizeClass="w-11 h-11 text-sm"
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[15px] font-semibold text-gray-900 truncate">
-                          {conv.customerName}
+                        <span className="text-[15px] font-semibold text-gray-900 truncate flex items-center gap-1.5">
+                          <span className="truncate">{conv.customerName}</span>
+                          {linkedOrderCount > 0 && (
+                            <span
+                              title={`${linkedOrderCount}টি অর্ডার রয়েছে`}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-semibold shrink-0"
+                            >
+                              <ShoppingBag size={10} />
+                              {linkedOrderCount}
+                            </span>
+                          )}
                         </span>
                         <span className="inline-flex items-center gap-1 text-[11px] text-gray-500 whitespace-nowrap shrink-0">
                           <ChannelGlyph channel={conv.channel} size="xs" />
@@ -758,9 +812,9 @@ export function ConversationsView() {
                           <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[10px] font-semibold shrink-0">
                             ক্রেডিট শেষ
                           </span>
-                        ) : convCountdown ? (
-                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold tabular-nums shrink-0">
-                            {convCountdown}
+                        ) : conv.aiMode === 'human_takeover' ? (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-semibold shrink-0">
+                            হিউম্যান মোড
                           </span>
                         ) : conv.unreadCount > 0 ? (
                           <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#D9571A] text-white text-[10px] font-bold flex items-center justify-center shrink-0 tabular-nums">
@@ -795,11 +849,12 @@ export function ConversationsView() {
                   >
                     <ArrowLeft size={18} />
                   </button>
-                  <div
-                    className={`w-9 h-9 rounded-full text-white text-xs font-bold flex items-center justify-center shrink-0 ${activeThread.avatarColor}`}
-                  >
-                    {activeThread.avatarInitials}
-                  </div>
+                  <CustomerAvatar
+                    src={activeThread.customerProfilePic}
+                    initials={activeThread.avatarInitials}
+                    colorClass={activeThread.avatarColor}
+                    sizeClass="w-9 h-9 text-xs"
+                  />
                   <div className="min-w-0">
                     <div className="text-sm font-bold text-gray-900 truncate">
                       {activeThread.customerName}
@@ -813,37 +868,47 @@ export function ConversationsView() {
                             : 'লাইভ Messenger'
                           : 'স্থানীয় প্রিভিউ'}
                       </span>
-                      {activeCountdown && (
-                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold tabular-nums">
-                          <Clock size={10} /> Takeover {activeCountdown}
+                      {activeThread.aiMode === 'human_takeover' && (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                          <Headphones size={10} /> হিউম্যান মোড (AI পজড)
                         </span>
                       )}
                     </div>
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={togglingAI}
-                  onClick={() => void handleToggleTakeover()}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
-                    activeThread.aiMode === 'human_takeover'
-                      ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
-                      : 'bg-white border-[#D9571A]/40 text-[#D9571A] hover:bg-[#FFF5EE]'
-                  }`}
-                >
-                  {togglingAI ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : activeThread.aiMode === 'human_takeover' ? (
-                    <>
-                      <Bot size={14} /> AI চালু করুন
-                    </>
-                  ) : (
-                    <>
-                      <Headphones size={14} /> Human Takeover
-                    </>
-                  )}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <AppLink
+                    to="/dashboard/billing"
+                    title="অবশিষ্ট AI ক্রেডিট"
+                    className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-gray-50 border border-gray-200 hover:border-[#D9571A]/40 text-xs font-semibold text-gray-700 tabular-nums"
+                  >
+                    <Coins size={13} className="text-[#D9571A]" />
+                    <span>{(tenant.availableCredits ?? 0).toLocaleString('en-US')}</span>
+                  </AppLink>
+                  <button
+                    type="button"
+                    disabled={togglingAI}
+                    onClick={() => void handleToggleTakeover()}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                      activeThread.aiMode === 'human_takeover'
+                        ? 'bg-amber-50 border-amber-200 text-amber-800 hover:bg-amber-100'
+                        : 'bg-white border-[#D9571A]/40 text-[#D9571A] hover:bg-[#FFF5EE]'
+                    }`}
+                  >
+                    {togglingAI ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : activeThread.aiMode === 'human_takeover' ? (
+                      <>
+                        <Bot size={14} /> AI চালু করুন
+                      </>
+                    ) : (
+                      <>
+                        <Headphones size={14} /> Human Takeover
+                      </>
+                    )}
+                  </button>
+                </div>
               </div>
 
               {activeThread.pauseReason === 'insufficient_credits' && (
@@ -948,7 +1013,7 @@ export function ConversationsView() {
                     }}
                     placeholder={
                       isLiveMode
-                        ? 'মেসেজ পাঠালে ৩০ মিনিটের Human Takeover চালু হবে...'
+                        ? 'ম্যানুয়াল রিপ্লাই লিখুন (পাঠালে হিউম্যান মোড চালু হয়ে AI পজ থাকবে)...'
                         : 'মেসেজ লিখুন বা AI ড্রাফট নিন...'
                     }
                     className="flex-1 px-4 py-2.5 rounded-xl bg-gray-100 text-sm text-gray-900 placeholder:text-gray-500 outline-none focus:bg-white focus:ring-2 focus:ring-[#D9571A]/30"
@@ -994,10 +1059,13 @@ export function ConversationsView() {
           {activeThread && (
             <>
               <div className="text-center pb-4 border-b border-gray-100">
-                <div
-                  className={`w-16 h-16 rounded-full text-white text-xl font-bold flex items-center justify-center mx-auto mb-3 ${activeThread.avatarColor}`}
-                >
-                  {activeThread.avatarInitials}
+                <div className="flex justify-center mb-3">
+                  <CustomerAvatar
+                    src={activeThread.customerProfilePic}
+                    initials={activeThread.avatarInitials}
+                    colorClass={activeThread.avatarColor}
+                    sizeClass="w-16 h-16 text-xl"
+                  />
                 </div>
                 <h3 className="text-base font-bold text-gray-900">{activeThread.customerName}</h3>
                 <p className="text-xs text-gray-500 mt-0.5">{activeThread.pageName}</p>
@@ -1029,21 +1097,22 @@ export function ConversationsView() {
                 <h4 className="text-xs font-semibold text-gray-500">AI স্ট্যাটাস</h4>
                 <div
                   className={`p-3 rounded-xl border text-xs flex items-start gap-2 ${
-                    activeCountdown
-                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    activeThread.pauseReason === 'insufficient_credits'
+                      ? 'bg-rose-50 border-rose-200 text-rose-900'
                       : activeThread.aiMode === 'human_takeover'
-                      ? 'bg-gray-50 border-gray-200 text-gray-700'
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
                       : 'bg-emerald-50 border-emerald-200 text-emerald-900'
                   }`}
                 >
-                  {!activeCountdown && activeThread.aiMode !== 'human_takeover' && (
-                    <LivePulseDot tone="emerald" className="mt-1" />
-                  )}
+                  {activeThread.aiMode !== 'human_takeover' &&
+                    activeThread.pauseReason !== 'insufficient_credits' && (
+                      <LivePulseDot tone="emerald" className="mt-1" />
+                    )}
                   <span>
-                    {activeCountdown
-                      ? `৩০ মিনিটের Human Takeover সক্রিয় — AI পুনরায় চালু হতে বাকি: ${activeCountdown}`
+                    {activeThread.pauseReason === 'insufficient_credits'
+                      ? 'ক্রেডিট শেষ হওয়ায় এই চ্যাটে AI বন্ধ রয়েছে। ক্রেডিট রিচার্জ করলে পুনরায় চালু করতে পারবেন।'
                       : activeThread.aiMode === 'human_takeover'
-                      ? 'এই চ্যাটে AI ম্যানুয়ালি বন্ধ রয়েছে।'
+                      ? 'হিউম্যান মোড সক্রিয় — AI পজ করা আছে এবং আপনি "AI চালু করুন" বাটনে ক্লিক না করা পর্যন্ত বন্ধ থাকবে।'
                       : 'AI এজেন্ট সক্রিয় — স্বয়ংক্রিয়ভাবে রিপ্লাই দিতে প্রস্তুত।'}
                   </span>
                 </div>

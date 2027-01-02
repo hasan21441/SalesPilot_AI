@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { type User } from 'firebase/auth';
@@ -29,7 +29,9 @@ import {
   saveKnowledgeBaseToFirestore,
   saveOrderToFirestore,
   saveProductToFirestore,
+  subscribeTenantOrders,
 } from '../services/firestoreSync';
+import { subscribeLiveConversations } from '../services/messengerClient';
 import {
   getTenantGeneralSettings,
   getTenantOverviewStats,
@@ -160,6 +162,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     text: string;
     tone: 'success' | 'info' | 'warning';
   } | null>(null);
+  const knownOrderIdsRef = useRef<Set<string> | null>(null);
 
   const showToast = useCallback(
     (text: string, tone: 'success' | 'info' | 'warning' = 'success') => {
@@ -379,6 +382,80 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setKnowledgeBase(createFreshKnowledgeBase('guest'));
     }
   }, [authLoading, currentUser?.uid, currentUser?.emailVerified, syncUserWorkspace]);
+
+  // Real-time Firestore listeners for conversations (sidebar unread count) & incoming Messenger AI orders
+  useEffect(() => {
+    knownOrderIdsRef.current = null;
+    if (authLoading || !currentUser || !currentUser.emailVerified) {
+      return;
+    }
+
+    const unsubConvs = subscribeLiveConversations(
+      currentUser.uid,
+      (liveList) => {
+        const mapped: ConversationThread[] = liveList.map((c) => ({
+          id: c.conversationId,
+          tenantId: c.tenantId,
+          customerName: c.customerName,
+          avatarInitials: c.customerName.slice(0, 2).toUpperCase(),
+          avatarColor: c.channel === 'instagram' ? 'bg-[#C13584]' : 'bg-[#1877F2]',
+          phone: c.phone || '',
+          address: c.address || '',
+          channel: c.channel,
+          pageName: c.pageId,
+          lastMessage: c.lastMessageText,
+          timeLabel: '',
+          unreadCount: c.unreadCount,
+          category: c.unreadCount > 0 ? 'pending' : 'messages',
+          aiMode: c.aiEnabled === false ? 'human_takeover' : 'active',
+          totalOrdersCount: 0,
+          totalSpentBdt: 0,
+          messages: [],
+        }));
+        setConversations(mapped);
+        setOverviewStats((prev) =>
+          prev ? { ...prev, totalConversations: liveList.length } : prev
+        );
+      },
+      () => {
+        // Non-blocking fallback
+      }
+    );
+
+    const unsubOrders = subscribeTenantOrders(
+      currentUser.uid,
+      (liveOrders) => {
+        if (knownOrderIdsRef.current === null) {
+          knownOrderIdsRef.current = new Set(liveOrders.map((o) => o.id));
+        } else {
+          const newlyCreatedAiOrder = liveOrders.find(
+            (o) => !knownOrderIdsRef.current!.has(o.id) && o.source === 'messenger_ai'
+          );
+          for (const o of liveOrders) {
+            knownOrderIdsRef.current.add(o.id);
+          }
+          if (newlyCreatedAiOrder) {
+            showToast(
+              `নতুন Messenger AI অর্ডার #${newlyCreatedAiOrder.orderNumber} (${newlyCreatedAiOrder.customerName}) এসেছে!`,
+              'success'
+            );
+          }
+        }
+        setOrders(liveOrders);
+        setOverviewStats((prev) =>
+          prev ? { ...prev, totalOrders: liveOrders.length } : prev
+        );
+      },
+      () => {
+        // Non-blocking fallback
+      }
+    );
+
+    return () => {
+      unsubConvs();
+      unsubOrders();
+    };
+  }, [authLoading, currentUser?.uid, currentUser?.emailVerified, showToast]);
 
   // Keep visible tenant owner/business/phone aligned with AuthContext userProfile
   useEffect(() => {

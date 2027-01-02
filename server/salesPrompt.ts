@@ -171,7 +171,7 @@ export const CALCULATE_DELIVERY_CHARGE_TOOL_PARAMETERS = {
 
 export const TRANSFER_TO_HUMAN_TOOL_NAME = 'transfer_to_human';
 export const TRANSFER_TO_HUMAN_TOOL_DESCRIPTION =
-  'Pause automated AI replies for 30 minutes and hand over this conversation to a human shop representative when the customer asks for a human/manager/owner, raises a refund/damage dispute, or triggers escalation keywords.';
+  'Pause automated AI replies and hand over this conversation to a human shop representative when the customer asks for a human/manager/owner, raises a refund/damage dispute, or triggers escalation keywords. Automated AI remains paused until manually re-enabled by the merchant.';
 export const TRANSFER_TO_HUMAN_TOOL_PARAMETERS = {
   type: 'object' as const,
   properties: {
@@ -417,8 +417,9 @@ export function buildSalesAgentSystemInstruction(
               ? 'OUT OF STOCK'
               : `In stock (${p.stockQuantity} pcs)`;
           const skuPart = p.sku ? ` | SKU: ${p.sku}` : '';
+          const imgPart = p.imageUrl ? ` | Image: ${p.imageUrl}` : '';
           const descPart = p.productDescription ? ` | ${p.productDescription.slice(0, 200)}` : '';
-          return `- [productId: ${p.productId}] ${p.productName}${skuPart} | ${pricePart} | ${stockPart} | Delivery Dhaka: ৳${p.deliveryChargeInside}, Outside: ৳${p.deliveryChargeOutside}${descPart}`;
+          return `- [productId: ${p.productId}] ${p.productName}${skuPart} | ${pricePart} | ${stockPart} | Delivery Dhaka: ৳${p.deliveryChargeInside}, Outside: ৳${p.deliveryChargeOutside}${imgPart}${descPart}`;
         })
         .join('\n')
     : 'NO ACTIVE PRODUCTS LISTED YET. Politely inform the customer that the product catalog is currently being updated.';
@@ -469,6 +470,7 @@ export function buildSalesAgentSystemInstruction(
     '5. Never invent final prices yourself — the server authoritatively recalculates totals from Firestore when calculate_delivery_charge or create_order executes.',
     '6. After create_order succeeds, warmly share the exact returned orderNumber, totalAmount, and paymentMethod.',
     `7. HUMAN ESCALATION: If the customer asks for a human/owner/manager, or raises a complaint/refund dispute${salesControl?.humanHandoffSettings?.autoEscalateOnDispute ? ' (auto-escalation enabled)' : ''}, call transfer_to_human immediately and reply empathetically that a human team member will respond shortly.`,
+    '8. META MESSAGING COMPLIANCE: Never send unsolicited promotional broadcasts, spam, or off-policy offers; answer strictly within active customer-initiated support or order inquiries.',
     escalationList ? `Escalation keywords: ${escalationList}` : '',
     salesControl?.salesInstructions ? `Global Admin Sales Instructions: ${salesControl.salesInstructions}` : '',
     salesControl?.businessInfo ? `Global Platform Business Context: ${salesControl.businessInfo}` : '',

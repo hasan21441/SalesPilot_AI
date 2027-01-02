@@ -91,7 +91,6 @@ import {
 } from './server/firestoreAdmin.ts';
 import { sendMessengerTextMessage } from './server/messengerService.ts';
 import {
-  HUMAN_TAKEOVER_DURATION_MS,
   getMessengerWebhookReadiness,
   processMessengerWebhookPayload,
   verifyMetaVerifyToken,
@@ -506,6 +505,31 @@ export async function createApp() {
     next();
   });
 
+  const scopedRateBuckets =
+    ((globalThis as unknown as { __spScopedRate?: Map<string, { count: number; resetAt: number }> })
+      .__spScopedRate ??= new Map());
+
+  function checkScopedRateLimit(key: string, maxRequests: number, windowMs = 60_000): boolean {
+    const now = Date.now();
+    if (scopedRateBuckets.size > 5000) {
+      for (const [k, v] of scopedRateBuckets.entries()) {
+        if (v.resetAt <= now) scopedRateBuckets.delete(k);
+      }
+      if (scopedRateBuckets.size > 5000) {
+        const oldest = scopedRateBuckets.keys().next().value;
+        if (oldest) scopedRateBuckets.delete(oldest);
+      }
+    }
+    const existing = scopedRateBuckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      scopedRateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (existing.count >= maxRequests) return false;
+    existing.count += 1;
+    return true;
+  }
+
   // ---- Phase 5: Central Meta Messenger & Instagram Webhooks (MUST be mounted BEFORE express.json for exact raw-body HMAC verification) ----
   const WEBHOOK_PATHS = [
     '/api/webhooks/messenger',
@@ -533,6 +557,11 @@ export async function createApp() {
     WEBHOOK_PATHS,
     express.raw({ type: 'application/json', limit: '2mb' }),
     async (req: Request, res: Response) => {
+      const clientIp = (req.ip || 'unknown').slice(0, 80);
+      if (!checkScopedRateLimit(`webhook:post:${clientIp}`, 600, 60_000)) {
+        res.status(429).json({ error: 'Webhook rate limit exceeded.' });
+        return;
+      }
       await hydratePlatformSecretsFromFirestore().catch(() => false);
       const rawBody = Buffer.isBuffer(req.body) ? req.body : undefined;
       const signature = req.get('x-hub-signature-256');
@@ -686,6 +715,11 @@ export async function createApp() {
       return;
     }
 
+    if (!checkScopedRateLimit(`messenger:reply:${authUser.uid}`, 60, 60_000)) {
+      res.status(429).json({ error: 'অনেক দ্রুত মেসেজ পাঠানো হচ্ছে। অনুগ্রহ করে কিছুক্ষণ অপেক্ষা করুন।' });
+      return;
+    }
+
     const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
     if (!tenantResult.ok) {
       res.status(tenantResult.status).json({ error: tenantResult.error });
@@ -720,6 +754,36 @@ export async function createApp() {
     if (!pageId || !customerPsid) {
       res.status(400).json({ error: 'এই কনভারসেশনের মেসেজিং তথ্য অসম্পূর্ণ।' });
       return;
+    }
+
+    // Meta 24-hour standard messaging window guard
+    let lastCustIso = safeStr(convDoc.lastCustomerMessageAt, 64);
+    if (!lastCustIso) {
+      const recentMsgs = await fsListCollectionByOwner(
+        callerCtx,
+        `tenants/${tenantResult.tenantId}/conversations/${conversationId}/messages`,
+        tenantResult.tenantId,
+        40
+      ).catch(() => []);
+      for (const m of recentMsgs) {
+        if (m.senderType === 'customer' && typeof m.timestamp === 'string') {
+          if (!lastCustIso || m.timestamp > lastCustIso) {
+            lastCustIso = m.timestamp;
+          }
+        }
+      }
+    }
+    if (lastCustIso) {
+      const lastCustMs = Date.parse(lastCustIso);
+      if (Number.isFinite(lastCustMs) && Date.now() - lastCustMs > 24 * 60 * 60 * 1000) {
+        res.status(422).json({
+          ok: false,
+          errorCode: 'MESSAGING_WINDOW_EXPIRED',
+          error:
+            'Meta ২৪ ঘণ্টার মেসেজিং উইন্ডো শেষ হয়ে গেছে। কাস্টমার নতুন মেসেজ না পাঠানো পর্যন্ত সাধারণ রিপ্লাই পাঠানো যাবে না।',
+        });
+        return;
+      }
     }
 
     let sendRes: {
@@ -780,7 +844,7 @@ export async function createApp() {
     }
 
     const nowIso = new Date().toISOString();
-    const takeoverUntilIso = new Date(Date.now() + HUMAN_TAKEOVER_DURATION_MS).toISOString();
+    const takeoverUntilIso = '';
 
     try {
       const savedMsg = await saveServerConversationMessage(callerCtx, {
@@ -850,6 +914,10 @@ export async function createApp() {
       });
       return;
     }
+    if (!checkScopedRateLimit(`messenger:toggle:${authUser.uid}`, 60, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
+      return;
+    }
 
     const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
     if (!tenantResult.ok) {
@@ -880,7 +948,7 @@ export async function createApp() {
         {
           aiEnabled,
           pauseReason: aiEnabled ? '' : 'manual_pause',
-          humanTakeoverUntil: aiEnabled ? '' : safeStr(existing.humanTakeoverUntil, 64),
+          humanTakeoverUntil: '',
           updatedAt: fsTimestamp(nowIso),
         },
         ['aiEnabled', 'pauseReason', 'humanTakeoverUntil', 'updatedAt']
@@ -894,6 +962,60 @@ export async function createApp() {
       });
     } catch {
       res.status(500).json({ error: 'কনভারসেশনের AI স্ট্যাটাস আপডেট করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/messenger/mark-read', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({
+        error: 'কনভারসেশন আপডেট করতে আগে আপনার ইমেইল যাচাই করুন।',
+      });
+      return;
+    }
+    if (!checkScopedRateLimit(`messenger:read:${authUser.uid}`, 60, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    const conversationId = sanitizeDocId(safeStr(req.body?.conversationId, 128));
+    if (!conversationId) {
+      res.status(400).json({ error: 'কনভারসেশন আইডি প্রয়োজন।' });
+      return;
+    }
+
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const convPath = `tenants/${tenantResult.tenantId}/conversations/${conversationId}`;
+    const existing = await fsGetDoc(callerCtx, convPath).catch(() => null);
+    if (!existing) {
+      res.status(404).json({ error: 'আপনার অ্যাকাউন্টে এই কনভারসেশনটি পাওয়া যায়নি।' });
+      return;
+    }
+
+    try {
+      await fsPatchDoc(
+        callerCtx,
+        convPath,
+        {
+          unreadCount: 0,
+          updatedAt: fsTimestamp(new Date().toISOString()),
+        },
+        ['unreadCount', 'updatedAt']
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, conversationId, unreadCount: 0 });
+    } catch {
+      res.status(500).json({ error: 'Unread স্ট্যাটাস আপডেট করা যায়নি।' });
     }
   });
 
@@ -921,8 +1043,8 @@ export async function createApp() {
       lastTokenValidationAt: entry.lastTokenValidationAt,
       aiAgentEnabled:
         entry.connectionStatus === 'Connected'
-          ? entry.aiAgentEnabled !== false
-          : Boolean(entry.aiAgentEnabled),
+          ? Boolean(entry.aiAgentEnabled)
+          : false,
       connectedAt: entry.connectedAt,
       updatedAt: entry.updatedAt,
     };
@@ -949,6 +1071,10 @@ export async function createApp() {
       res.status(403).json({
         error: 'Facebook Page সংযোগ করতে আগে আপনার ইমেইল ঠিকানা যাচাই করুন।',
       });
+      return;
+    }
+    if (!checkScopedRateLimit(`meta:oauth:${authUser.uid}`, 20, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি OAuth অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
       return;
     }
 
@@ -1152,6 +1278,10 @@ export async function createApp() {
       res.status(403).json({
         error: 'Facebook Page সংযোগ সম্পন্ন করতে আগে আপনার ইমেইল যাচাই করুন।',
       });
+      return;
+    }
+    if (!checkScopedRateLimit(`meta:pages:${authUser.uid}`, 30, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি পেজ অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
       return;
     }
 
@@ -1460,6 +1590,10 @@ export async function createApp() {
       res.status(403).json({ error: 'টোকেন যাচাই করতে আগে ইমেইল যাচাই করুন।' });
       return;
     }
+    if (!checkScopedRateLimit(`meta:pages:${authUser.uid}`, 30, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি পেজ অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
+      return;
+    }
 
     const pageId = safeStr(req.body?.pageId, 128);
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(pageId)) {
@@ -1621,6 +1755,10 @@ export async function createApp() {
       res.status(403).json({ error: 'পেজ ডিসকানেক্ট করতে আগে ইমেইল যাচাই করুন।' });
       return;
     }
+    if (!checkScopedRateLimit(`meta:pages:${authUser.uid}`, 30, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি পেজ অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
+      return;
+    }
 
     const pageId = safeStr(req.body?.pageId, 128);
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(pageId)) {
@@ -1712,6 +1850,10 @@ export async function createApp() {
     }
     if (!authUser.emailVerified) {
       res.status(403).json({ error: 'AI স্ট্যাটাস পরিবর্তন করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+    if (!checkScopedRateLimit(`meta:pages:${authUser.uid}`, 30, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি পেজ অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
       return;
     }
 
@@ -1825,6 +1967,10 @@ export async function createApp() {
     }
     if (!authUser.emailVerified) {
       res.status(403).json({ error: 'পেজ AI সেটিংস পরিবর্তন করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+    if (!checkScopedRateLimit(`meta:pages:${authUser.uid}`, 30, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি পেজ অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
       return;
     }
 
@@ -1959,6 +2105,10 @@ export async function createApp() {
       res.status(403).json({ error: 'Webhook সাবস্ক্রাইব করতে আগে ইমেইল যাচাই করুন।' });
       return;
     }
+    if (!checkScopedRateLimit(`meta:pages:${authUser.uid}`, 30, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি পেজ অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
+      return;
+    }
 
     const pageId = safeStr(req.params.pageId, 128);
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(pageId)) {
@@ -2036,6 +2186,10 @@ export async function createApp() {
     const authUser = await verifyFirebaseBearerToken(req);
     if (!authUser.ok) {
       res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!checkScopedRateLimit(`meta:oauth:${authUser.uid}`, 20, 60_000)) {
+      res.status(429).json({ error: 'অনেক বেশি OAuth অনুরোধ পাঠানো হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
       return;
     }
     if (!authUser.emailVerified) {

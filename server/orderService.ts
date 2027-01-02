@@ -481,6 +481,7 @@ export interface AgentSafeProductSummary {
   deliveryChargeInside: number;
   deliveryChargeOutside: number;
   productDescription: string;
+  imageUrl?: string;
 }
 
 function toAgentSafeProduct(p: ServerProduct): AgentSafeProductSummary {
@@ -497,6 +498,7 @@ function toAgentSafeProduct(p: ServerProduct): AgentSafeProductSummary {
     deliveryChargeInside: p.deliveryChargeInside,
     deliveryChargeOutside: p.deliveryChargeOutside,
     productDescription: p.productDescription,
+    ...(p.imageUrl ? { imageUrl: p.imageUrl } : {}),
   };
 }
 
