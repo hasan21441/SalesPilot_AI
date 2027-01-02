@@ -124,6 +124,7 @@ import {
   CRITICAL_CREDIT_THRESHOLD,
   LOW_CREDIT_THRESHOLD,
   completePaymentAndAddCredits,
+  createManualPaymentRequest,
   createPendingPaymentRecord,
   getTenantCreditBalance,
   listTenantCreditTransactions,
@@ -132,6 +133,12 @@ import {
   updatePaymentMetadata,
   type PaymentGatewayId,
 } from './server/creditService.ts';
+import { getManualBillingConfig } from './server/billingConfigService.ts';
+import {
+  getActiveSubscriptionPlans,
+  normalizeTenantSubscriptionStatus,
+  resolveSubscriptionPlan,
+} from './server/subscriptionService.ts';
 import {
   ASSISTANT_WELCOME_MESSAGE_BN,
   getAssistantQuotaStats,
@@ -1320,12 +1327,39 @@ export async function createApp() {
     const errors: Array<{ pageId: string; error: string }> = [];
     const warnings: Array<{ pageId: string; code: string; message: string }> = [];
 
+    // Enforce subscription maxFacebookPages limit on brand-new page connections
+    const callerCtx = buildCallerContext(authUser.rawToken);
+    const adminCtx = await getAdminContext().catch(() => null);
+    const subReadCtx = adminCtx || callerCtx;
+    const [tenantLimitDoc, existingTenantPages] = await Promise.all([
+      fsGetDoc(subReadCtx, `tenants/${tenantResult.tenantId}`).catch(() => null),
+      fsListCollection(subReadCtx, `tenants/${tenantResult.tenantId}/facebookPages`, 50).catch(() => []),
+    ]);
+    const connectedPageIdsSet = new Set<string>();
+    for (const p of listSafePagesForTenant(tenantResult.tenantId)) {
+      if (p.connectionStatus !== 'Disconnected') connectedPageIdsSet.add(p.pageId);
+    }
+    for (const fp of existingTenantPages) {
+      const pid = typeof fp.pageId === 'string' ? fp.pageId : String(fp.__id || '');
+      if (pid && fp.connectionStatus !== 'Disconnected') connectedPageIdsSet.add(pid);
+    }
+    const maxPagesAllowed = Math.max(1, Number(tenantLimitDoc?.maxFacebookPages) || 20);
+
     for (const pageId of selectedIds) {
       const candidate = pending.pages.find((p) => p.pageId === pageId);
       if (!candidate) {
         errors.push({ pageId, error: 'নির্বাচিত পেজটি আপনার অনুমোদিত তালিকায় পাওয়া যায়নি।' });
         continue;
       }
+
+      if (!connectedPageIdsSet.has(pageId) && connectedPageIdsSet.size >= maxPagesAllowed) {
+        errors.push({
+          pageId,
+          error: `আপনার বর্তমান প্ল্যানে সর্বোচ্চ ${maxPagesAllowed}টি Facebook পেজ সংযোগ করা যায়। অতিরিক্ত পেজের জন্য প্ল্যান আপগ্রেড করুন।`,
+        });
+        continue;
+      }
+      connectedPageIdsSet.add(pageId);
 
       const taskCheck = evaluatePageTasks(candidate.pageTasks);
       if (!taskCheck.hasRequiredTasks) {
@@ -3508,12 +3542,39 @@ export async function createApp() {
     const readCtx = adminCtx || buildCallerContext(authUser.rawToken);
 
     try {
-      const [balance, transactions, payments, packages] = await Promise.all([
-        getTenantCreditBalance(readCtx, tenantResult.tenantId),
-        listTenantCreditTransactions(readCtx, tenantResult.tenantId, 100),
-        listTenantPayments(readCtx, tenantResult.tenantId, 100),
-        getServerCreditPackages(adminCtx),
-      ]);
+      const [balance, transactions, payments, packages, manualConfig, subscriptionPlans, tenantDoc] =
+        await Promise.all([
+          getTenantCreditBalance(readCtx, tenantResult.tenantId),
+          listTenantCreditTransactions(readCtx, tenantResult.tenantId, 100),
+          listTenantPayments(readCtx, tenantResult.tenantId, 100),
+          getServerCreditPackages(readCtx),
+          getManualBillingConfig(readCtx),
+          getActiveSubscriptionPlans(readCtx),
+          fsGetDoc(readCtx, `tenants/${tenantResult.tenantId}`).catch(() => null),
+        ]);
+
+      const subPlanId = String(
+        tenantDoc?.subscriptionPlanId || tenantDoc?.planId || tenantDoc?.subscriptionPlan || 'starter'
+      );
+      const subExp = String(tenantDoc?.subscriptionExpiresAt || tenantDoc?.subscriptionExpiry || '');
+      const subscription = {
+        planId: subPlanId,
+        planName: String(
+          tenantDoc?.subscriptionPlanName ||
+            subscriptionPlans.find((p) => p.planId === subPlanId)?.name ||
+            'Starter'
+        ),
+        status: normalizeTenantSubscriptionStatus(
+          tenantDoc?.subscriptionStatus,
+          subExp,
+          tenantDoc?.status
+        ),
+        billingCycle: tenantDoc?.subscriptionBillingCycle === 'yearly' ? 'yearly' : 'monthly',
+        startedAt: String(tenantDoc?.subscriptionStartedAt || tenantDoc?.createdAt || ''),
+        expiresAt: subExp,
+        maxFacebookPages: Math.max(1, Number(tenantDoc?.maxFacebookPages) || 2),
+        aiMonthlyLimit: Math.max(0, Number(tenantDoc?.aiMonthlyLimit) || 0),
+      };
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -3522,6 +3583,9 @@ export async function createApp() {
         transactions,
         payments,
         packages,
+        manualConfig,
+        subscriptionPlans,
+        subscription,
         gateways: getPaymentGatewayReadiness(),
         adminFirestoreConfigured: isAdminFirestoreConfigured(),
         lowCreditThreshold: LOW_CREDIT_THRESHOLD,
@@ -3530,6 +3594,143 @@ export async function createApp() {
     } catch {
       res.status(500).json({ error: 'বিলিং তথ্য লোড করা যায়নি।' });
     }
+  });
+
+  app.get('/api/billing/manual-config', async (_req: Request, res: Response) => {
+    const adminCtx = await getAdminContext().catch(() => null);
+    const [manualConfig, subscriptionPlans, packages] = await Promise.all([
+      getManualBillingConfig(adminCtx),
+      getActiveSubscriptionPlans(adminCtx),
+      getServerCreditPackages(adminCtx),
+    ]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, manualConfig, subscriptionPlans, packages });
+  });
+
+  app.post('/api/billing/manual-submit', async (req: Request, res: Response) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser.ok) {
+      res.status(authUser.status).json({ error: authUser.error });
+      return;
+    }
+    if (!authUser.emailVerified) {
+      res.status(403).json({ error: 'পেমেন্ট সাবমিট করতে আগে ইমেইল যাচাই করুন।' });
+      return;
+    }
+    if (!checkBillingRateLimit(`manual_submit:${authUser.uid}`, 10, 60_000)) {
+      res.status(429).json({ error: 'অল্প সময়ে অনেকবার অনুরোধ করা হয়েছে। কিছুক্ষণ পর চেষ্টা করুন।' });
+      return;
+    }
+
+    const tenantResult = await resolveTrustedTenantId(authUser.uid, authUser.rawToken);
+    if (!tenantResult.ok) {
+      res.status(tenantResult.status).json({ error: tenantResult.error });
+      return;
+    }
+
+    const rawMethod = safeStr(req.body?.method || req.body?.gateway, 32).toLowerCase();
+    const gateway: 'bkash_manual' | 'nagad_manual' | 'bank_manual' | null =
+      rawMethod === 'bkash' || rawMethod === 'bkash_manual'
+        ? 'bkash_manual'
+        : rawMethod === 'nagad' || rawMethod === 'nagad_manual'
+        ? 'nagad_manual'
+        : rawMethod === 'bank' || rawMethod === 'bank_manual'
+        ? 'bank_manual'
+        : null;
+
+    if (!gateway) {
+      res.status(400).json({ error: 'সঠিক পেমেন্ট মাধ্যম নির্বাচন করুন (bKash / Nagad / Bank)।' });
+      return;
+    }
+
+    const adminCtx = await getAdminContext().catch(() => null);
+    const writeCtx = adminCtx || buildCallerContext(authUser.rawToken);
+    const manualConfig = await getManualBillingConfig(writeCtx);
+
+    if (!manualConfig.manualEnabled) {
+      res.status(503).json({ error: 'ম্যানুয়াল পেমেন্ট বর্তমানে সাময়িকভাবে বন্ধ রয়েছে।' });
+      return;
+    }
+    if (gateway === 'bkash_manual' && !manualConfig.bkash.enabled) {
+      res.status(400).json({ error: 'bKash ম্যানুয়াল পেমেন্ট বর্তমানে বন্ধ রয়েছে।' });
+      return;
+    }
+    if (gateway === 'nagad_manual' && !manualConfig.nagad.enabled) {
+      res.status(400).json({ error: 'Nagad ম্যানুয়াল পেমেন্ট বর্তমানে বন্ধ রয়েছে।' });
+      return;
+    }
+    if (gateway === 'bank_manual' && !manualConfig.bankTransfer.enabled) {
+      res.status(400).json({ error: 'ব্যাংক ট্রান্সফার বর্তমানে বন্ধ রয়েছে।' });
+      return;
+    }
+
+    const targetType = req.body?.paymentTargetType === 'subscription' ? 'subscription' : 'credits';
+    const packageId = safeStr(req.body?.packageId, 64);
+    const subscriptionPlanId = safeStr(req.body?.subscriptionPlanId, 64);
+    const billingCycle = req.body?.billingCycle === 'yearly' ? 'yearly' : 'monthly';
+    const customerName = safeStr(req.body?.customerName, 120) || authUser.email.split('@')[0] || 'Customer';
+    const senderNumber = safeStr(req.body?.senderNumber, 40);
+    const txId = safeStr(req.body?.txId, 120);
+
+    if (senderNumber.length < 6) {
+      res.status(400).json({ error: 'সঠিক প্রেরক মোবাইল বা অ্যাকাউন্ট নম্বর দিন।' });
+      return;
+    }
+    if (txId.length < 4) {
+      res.status(400).json({ error: 'সঠিক Transaction ID (TxID) দিন।' });
+      return;
+    }
+
+    // Resolve price & credits STRICTLY server-side from catalog (never trust client price/credits)
+    let authoritativeAmount = 0;
+    let authoritativeCredits = 0;
+    let resolvedPkgId = packageId;
+
+    if (targetType === 'subscription') {
+      const plan = await resolveSubscriptionPlan(subscriptionPlanId || packageId, writeCtx);
+      if (!plan) {
+        res.status(400).json({ error: 'নির্বাচিত সাবস্ক্রিপশন প্ল্যানটি বৈধ নয় বা বন্ধ রয়েছে।' });
+        return;
+      }
+      authoritativeAmount = billingCycle === 'yearly' ? plan.yearlyPriceBdt : plan.monthlyPriceBdt;
+      authoritativeCredits = plan.includedCredits;
+      resolvedPkgId = `${plan.planId}_${billingCycle}`;
+      if (authoritativeAmount <= 0) {
+        res.status(400).json({ error: 'ফ্রি প্ল্যানের জন্য পেমেন্ট জমা দেওয়ার প্রয়োজন নেই।' });
+        return;
+      }
+    } else {
+      const pkg = await resolveServerCreditPackage(packageId, writeCtx);
+      if (!pkg) {
+        res.status(400).json({ error: 'নির্বাচিত ক্রেডিট প্যাকেজটি বৈধ নয় বা বন্ধ রয়েছে।' });
+        return;
+      }
+      authoritativeAmount = pkg.priceBdt;
+      authoritativeCredits = pkg.credits;
+      resolvedPkgId = pkg.packageId;
+    }
+
+    const result = await createManualPaymentRequest(writeCtx, {
+      tenantId: tenantResult.tenantId,
+      gateway,
+      customerName,
+      senderNumber,
+      txId,
+      amount: authoritativeAmount,
+      credits: authoritativeCredits,
+      packageId: resolvedPkgId,
+      paymentTargetType: targetType,
+      ...(targetType === 'subscription' ? { subscriptionPlanId: subscriptionPlanId || packageId, billingCycle } : {}),
+    });
+
+    if (!result.ok) {
+      const status = 'code' in result && result.code === 'duplicate_txid' ? 409 : 400;
+      res.status(status).json({ error: result.error, code: result.code });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, payment: result.payment });
   });
 
   app.post('/api/billing/checkout', async (req: Request, res: Response) => {

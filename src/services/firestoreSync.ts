@@ -79,9 +79,20 @@ export async function loadTenantWorkspace(uid: string): Promise<{
         email: d.email,
         phone: d.phone || '',
         planId: d.planId,
-        availableCredits: d.availableCredits,
-        balanceBdt: d.balanceBdt,
-        totalCreditsUsed: d.totalCreditsUsed,
+        subscriptionPlanId: d.subscriptionPlanId || d.planId,
+        subscriptionPlanName: d.subscriptionPlanName,
+        subscriptionStatus: d.subscriptionStatus || 'active',
+        subscriptionBillingCycle: d.subscriptionBillingCycle === 'yearly' ? 'yearly' : 'monthly',
+        subscriptionExpiresAt: d.subscriptionExpiresAt || undefined,
+        maxFacebookPages: typeof d.maxFacebookPages === 'number' ? d.maxFacebookPages : undefined,
+        aiMonthlyLimit: typeof d.aiMonthlyLimit === 'number' ? d.aiMonthlyLimit : undefined,
+        availableCredits: Number(d.availableCredits) || 0,
+        balanceBdt: Number(d.balanceBdt) || 0,
+        totalCreditsUsed: Number(d.totalCreditsUsed) || 0,
+        unlimitedAI: Boolean(d.unlimitedAI),
+        unlimitedAIUntil: typeof d.unlimitedAIUntil === 'string' ? d.unlimitedAIUntil : undefined,
+        status: d.status === 'deleted' ? 'deleted' : d.status === 'suspended' ? 'suspended' : 'active',
+        permanentlyDeleted: Boolean(d.permanentlyDeleted),
         currency: 'BDT',
         createdAt: d.createdAt?.toDate?.()?.toISOString?.()?.slice(0, 10) || '2026-12-28',
       };
@@ -604,6 +615,84 @@ export function subscribeTenantOrders(
       }
     }
   );
+}
+
+export function subscribeTenantRealtimeSync(
+  uid: string,
+  onPatch: (patch: Partial<TenantProfile>) => void,
+  onError?: (err: unknown) => void
+): () => void {
+  const safeUid = safeId(uid);
+
+  const unsubTenant = onSnapshot(
+    doc(db, 'tenants', safeUid),
+    (snap) => {
+      if (!snap.exists()) return;
+      const d = snap.data();
+      const patch: Partial<TenantProfile> = {
+        planId:
+          d.planId === 'growth' || d.planId === 'business'
+            ? d.planId
+            : d.planId === 'starter'
+            ? 'starter'
+            : undefined,
+        subscriptionPlanId: typeof d.subscriptionPlanId === 'string' ? d.subscriptionPlanId : undefined,
+        subscriptionPlanName: typeof d.subscriptionPlanName === 'string' ? d.subscriptionPlanName : undefined,
+        subscriptionStatus:
+          d.subscriptionStatus === 'active' ||
+          d.subscriptionStatus === 'pending' ||
+          d.subscriptionStatus === 'expired' ||
+          d.subscriptionStatus === 'cancelled' ||
+          d.subscriptionStatus === 'suspended'
+            ? d.subscriptionStatus
+            : undefined,
+        subscriptionBillingCycle:
+          d.subscriptionBillingCycle === 'yearly'
+            ? 'yearly'
+            : d.subscriptionBillingCycle === 'monthly'
+            ? 'monthly'
+            : undefined,
+        subscriptionExpiresAt: typeof d.subscriptionExpiresAt === 'string' ? d.subscriptionExpiresAt : undefined,
+        maxFacebookPages: typeof d.maxFacebookPages === 'number' ? d.maxFacebookPages : undefined,
+        aiMonthlyLimit: typeof d.aiMonthlyLimit === 'number' ? d.aiMonthlyLimit : undefined,
+        unlimitedAI: typeof d.unlimitedAI === 'boolean' ? d.unlimitedAI : undefined,
+        unlimitedAIUntil: typeof d.unlimitedAIUntil === 'string' ? d.unlimitedAIUntil : undefined,
+        status: d.status === 'deleted' ? 'deleted' : d.status === 'suspended' ? 'suspended' : 'active',
+        permanentlyDeleted: Boolean(d.permanentlyDeleted),
+      };
+      if (typeof d.ownerName === 'string' && d.ownerName) patch.ownerName = d.ownerName;
+      if (typeof d.businessName === 'string' && d.businessName) patch.businessName = d.businessName;
+      if (typeof d.phone === 'string') patch.phone = d.phone;
+      if (typeof d.availableCredits === 'number') patch.availableCredits = d.availableCredits;
+      if (typeof d.totalCreditsUsed === 'number') patch.totalCreditsUsed = d.totalCreditsUsed;
+      onPatch(patch);
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+
+  const unsubCredits = onSnapshot(
+    doc(db, 'tenants', safeUid, 'billing', 'credits'),
+    (snap) => {
+      if (!snap.exists()) return;
+      const d = snap.data();
+      const patch: Partial<TenantProfile> = {};
+      if (typeof d.availableCredits === 'number') patch.availableCredits = d.availableCredits;
+      if (typeof d.totalUsed === 'number') patch.totalCreditsUsed = d.totalUsed;
+      if (typeof d.unlimitedAI === 'boolean') patch.unlimitedAI = d.unlimitedAI;
+      if (typeof d.unlimitedAIUntil === 'string') patch.unlimitedAIUntil = d.unlimitedAIUntil;
+      if (Object.keys(patch).length > 0) onPatch(patch);
+    },
+    (error) => {
+      if (onError) onError(error);
+    }
+  );
+
+  return () => {
+    unsubTenant();
+    unsubCredits();
+  };
 }
 
 

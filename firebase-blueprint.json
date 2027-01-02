@@ -12,7 +12,9 @@
         "email": { "type": "string", "format": "email", "maxLength": 180 },
         "phone": { "type": "string", "maxLength": 32 },
         "role": { "type": "string", "enum": ["owner"] },
-        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "status": { "type": "string", "enum": ["active", "suspended", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "permanentlyDeleted": { "type": "boolean" },
         "lastLoginAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -32,6 +34,14 @@
         "phone": { "type": "string", "maxLength": 32 },
         "planId": { "type": "string", "enum": ["starter", "growth", "business"] },
         "subscriptionPlan": { "type": "string", "enum": ["starter", "growth", "business"] },
+        "subscriptionPlanId": { "type": "string", "maxLength": 64 },
+        "subscriptionPlanName": { "type": "string", "maxLength": 80 },
+        "subscriptionStatus": { "type": "string", "enum": ["active", "pending", "expired", "cancelled", "suspended"] },
+        "subscriptionBillingCycle": { "type": "string", "enum": ["monthly", "yearly"] },
+        "subscriptionStartedAt": { "type": "string", "maxLength": 64 },
+        "subscriptionExpiresAt": { "type": "string", "maxLength": 64 },
+        "maxFacebookPages": { "type": "integer" },
+        "aiMonthlyLimit": { "type": "integer" },
         "availableCredits": { "type": "integer" },
         "totalBonusCredits": { "type": "integer" },
         "unlimitedAI": { "type": "boolean" },
@@ -40,7 +50,12 @@
         "balanceBdt": { "type": "number" },
         "totalCreditsUsed": { "type": "integer" },
         "currency": { "type": "string", "enum": ["BDT"] },
-        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "status": { "type": "string", "enum": ["active", "suspended", "deleted"] },
+        "deletedAt": { "type": "string", "maxLength": 64 },
+        "deletedBy": { "type": "string", "maxLength": 180 },
+        "deleteReason": { "type": "string", "maxLength": 300 },
+        "permanentlyDeleted": { "type": "boolean" },
+        "adminNote": { "type": "string", "maxLength": 400 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -283,12 +298,13 @@
     },
     "AdminRecord": {
       "title": "AdminRecord",
-      "description": "Authorized platform administrator entry keyed by Firebase Auth UID.",
+      "description": "Authorized platform administrator entry keyed by Firebase Auth UID with RBAC role.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 180 },
         "label": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["super_admin", "admin", "support_admin"] },
         "addedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -421,7 +437,10 @@
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "availableCredits": { "type": "integer" },
         "totalPurchased": { "type": "integer" },
+        "totalBonusCredits": { "type": "integer" },
         "totalUsed": { "type": "integer" },
+        "unlimitedAI": { "type": "boolean" },
+        "unlimitedAIUntil": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -435,26 +454,29 @@
         "transactionId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "type": { "type": "string", "enum": ["purchase", "deduction", "refund", "adjustment"] },
+        "type": { "type": "string", "enum": ["purchase", "deduction", "refund", "adjustment", "manual_recharge", "admin_deduction", "bonus_credit", "ai_usage", "subscription_allocation"] },
         "amount": { "type": "integer" },
         "balanceBefore": { "type": "integer" },
         "balanceAfter": { "type": "integer" },
         "description": { "type": "string", "maxLength": 240 },
         "referenceId": { "type": "string", "maxLength": 160 },
         "idempotencyKey": { "type": "string", "maxLength": 200 },
+        "adminId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "adminNote": { "type": "string", "maxLength": 300 },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["transactionId", "tenantId", "ownerId", "type", "amount", "balanceBefore", "balanceAfter", "description", "referenceId", "idempotencyKey", "createdAt"]
     },
     "PaymentRecord": {
       "title": "PaymentRecord",
-      "description": "Server-verified UddoktaPay or bKash payment record per tenant (no secrets or access tokens).",
+      "description": "Server-verified online gateway or admin-reviewed manual payment record per tenant.",
       "type": "object",
       "properties": {
         "paymentId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "gateway": { "type": "string", "enum": ["uddoktapay", "bkash"] },
+        "gateway": { "type": "string", "enum": ["uddoktapay", "bkash", "bkash_manual", "nagad_manual", "bank_manual"] },
         "packageId": { "type": "string", "maxLength": 64 },
         "credits": { "type": "integer" },
         "amount": { "type": "number" },
@@ -463,13 +485,47 @@
         "gatewayInvoiceId": { "type": "string", "maxLength": 160 },
         "gatewayPaymentId": { "type": "string", "maxLength": 160 },
         "gatewayTransactionId": { "type": "string", "maxLength": 160 },
-        "paymentStatus": { "type": "string", "enum": ["pending", "processing", "completed", "failed", "cancelled", "expired"] },
+        "paymentStatus": { "type": "string", "enum": ["pending", "processing", "completed", "rejected", "failed", "cancelled", "expired"] },
         "statusReason": { "type": "string", "maxLength": 240 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "senderNumber": { "type": "string", "maxLength": 40 },
+        "paymentTargetType": { "type": "string", "enum": ["credits", "subscription"] },
+        "subscriptionPlanId": { "type": "string", "maxLength": 64 },
+        "billingCycle": { "type": "string", "enum": ["monthly", "yearly"] },
+        "rejectionReason": { "type": "string", "maxLength": 240 },
+        "reviewedBy": { "type": "string", "maxLength": 180 },
+        "reviewedAt": { "type": "string", "maxLength": 64 },
         "verifiedAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["paymentId", "tenantId", "ownerId", "gateway", "packageId", "credits", "amount", "currency", "paymentReference", "paymentStatus", "createdAt", "updatedAt"]
+    },
+    "TenantSubscription": {
+      "title": "TenantSubscription",
+      "description": "Subscription assignment and lifecycle record stored at /tenants/{tenantId}/subscriptions/{subscriptionId}.",
+      "type": "object",
+      "properties": {
+        "subscriptionId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "planId": { "type": "string", "maxLength": 40 },
+        "planName": { "type": "string", "maxLength": 80 },
+        "billingCycle": { "type": "string", "enum": ["monthly", "yearly"] },
+        "status": { "type": "string", "enum": ["active", "pending", "expired", "cancelled", "suspended"] },
+        "priceBdt": { "type": "number" },
+        "includedCredits": { "type": "integer" },
+        "maxFacebookPages": { "type": "integer" },
+        "aiMonthlyLimit": { "type": "integer" },
+        "startedAt": { "type": "string", "maxLength": 64 },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "assignedBy": { "type": "string", "maxLength": 180 },
+        "reason": { "type": "string", "maxLength": 240 },
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["subscriptionId", "tenantId", "ownerId", "planId", "planName", "billingCycle", "status", "startedAt", "expiresAt", "createdAt", "updatedAt"]
     },
     "AuditLog": {
       "title": "AuditLog",
@@ -911,6 +967,22 @@
     "/systemConfig/salesAgentConfig": {
       "schema": { "$ref": "#/entities/SalesAgentControlConfig" },
       "description": "Super Admin persistent global AI Sales Agent control settings (Super Admin read-only, server write-only)."
+    },
+    "/systemConfig/manualBillingConfig": {
+      "description": "Admin-configured bKash, Nagad, and Bank Transfer payment instructions (signed-in read, operational admin write)."
+    },
+    "/systemConfig/subscriptionPlans": {
+      "description": "Admin-configured SaaS subscription plans (signed-in read, operational admin write)."
+    },
+    "/systemConfig/adminNotificationsState": {
+      "description": "Persistent read-state for Super Admin notification bell items."
+    },
+    "/manualTxDirectory/{txHash}": {
+      "description": "Atomic global deduplication index for manual payment Transaction IDs."
+    },
+    "/tenants/{tenantId}/subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/TenantSubscription" },
+      "description": "Tenant subscription assignment, renewal, and cancellation history."
     }
   }
 }

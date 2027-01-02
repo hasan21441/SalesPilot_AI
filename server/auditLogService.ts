@@ -26,38 +26,62 @@ export type AuditActionType =
   | 'client_activated'
   | 'client_suspended'
   | 'client_reactivated'
+  | 'client_edited'
+  | 'client_soft_deleted'
+  | 'client_recovered'
+  | 'client_permanently_deleted'
   | 'credits_added'
   | 'credits_deducted'
   | 'credits_bonus_granted'
   | 'credits_balance_set'
   | 'unlimited_ai_updated'
   | 'client_plan_changed'
+  | 'client_subscription_updated'
+  | 'subscription_plan_saved'
   | 'credit_pricing_updated'
   | 'credit_refund'
   | 'package_created'
   | 'package_updated'
   | 'package_toggled'
+  | 'manual_billing_config_updated'
   | 'system_settings_updated'
   | 'ai_provider_settings_updated'
   | 'api_credentials_updated'
   | 'page_ai_disabled'
   | 'page_ai_enabled'
   | 'payment_status_verified'
+  | 'payment_approved'
+  | 'payment_rejected'
   | 'payment_correction_note'
   | 'admin_added'
+  | 'admin_role_updated'
   | 'admin_removed'
   | 'credit_report_exported'
+  | 'revenue_report_exported'
   | 'support_request_updated'
   | 'assistant_settings_updated'
   | 'sales_agent_toggled'
-  | 'sales_agent_config_updated';
+  | 'sales_agent_config_updated'
+  | 'notification_dismissed';
 
 export interface AuditLogEntry {
   logId: string;
   adminId: string;
   adminEmail: string;
   action: AuditActionType;
-  targetType: 'client' | 'page' | 'credit' | 'payment' | 'package' | 'setting' | 'admin' | 'system' | 'support';
+  targetType:
+    | 'client'
+    | 'page'
+    | 'credit'
+    | 'payment'
+    | 'package'
+    | 'subscription'
+    | 'billing'
+    | 'setting'
+    | 'admin'
+    | 'system'
+    | 'support'
+    | 'notification';
   targetId: string;
   previousValue: Record<string, unknown> | null;
   newValue: Record<string, unknown> | null;

@@ -78,7 +78,7 @@ export interface ServerKnowledgeBase {
 
 export interface ServerTenantAIContext {
   tenantId: string;
-  tenantStatus: 'active' | 'suspended';
+  tenantStatus: 'active' | 'suspended' | 'deleted';
   businessName: string;
   personality: ServerAIPersonality;
   delivery: ServerDeliverySettings;
@@ -213,6 +213,82 @@ async function getAdminAccessToken(): Promise<ServerFirestoreContext | null> {
 
 export async function getAdminContext(): Promise<ServerFirestoreContext | null> {
   return getAdminAccessToken();
+}
+
+/**
+ * Deletes a Firebase Auth user account using Identity Toolkit REST API with Service Account JWT.
+ * Gracefully reports `{ deleted: false, reason }` if `FIREBASE_ADMIN_*` credentials are not configured.
+ */
+export async function deleteFirebaseAuthUser(
+  uid: string
+): Promise<{ deleted: boolean; notFound?: boolean; reason?: string }> {
+  const sa = getServiceAccountConfig();
+  if (!sa) {
+    return { deleted: false, reason: 'FIREBASE_ADMIN_* credentials not configured' };
+  }
+  const cleanUid = sanitizeDocId(uid);
+  if (!cleanUid) {
+    return { deleted: false, reason: 'Invalid UID' };
+  }
+  try {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const claims = base64UrlEncode(
+      JSON.stringify({
+        iss: sa.clientEmail,
+        scope: 'https://www.googleapis.com/auth/identitytoolkit https://www.googleapis.com/auth/cloud-platform',
+        aud: GOOGLE_TOKEN_URL,
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    );
+    const unsigned = `${header}.${claims}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(unsigned);
+    signer.end();
+    const assertion = `${unsigned}.${base64UrlEncode(signer.sign(sa.privateKey))}`;
+
+    const tokenResp = await fetch(GOOGLE_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+        assertion,
+      }).toString(),
+    });
+    if (!tokenResp.ok) {
+      return { deleted: false, reason: `Token exchange failed (${tokenResp.status})` };
+    }
+    const tokenData = (await tokenResp.json()) as { access_token?: string };
+    if (!tokenData.access_token) {
+      return { deleted: false, reason: 'Missing OAuth access_token' };
+    }
+
+    const delResp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(sa.projectId)}/accounts:delete`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenData.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ localId: cleanUid }),
+      }
+    );
+    if (delResp.ok) {
+      return { deleted: true };
+    }
+    const txt = await delResp.text().catch(() => '');
+    if (/USER_NOT_FOUND/i.test(txt)) {
+      return { deleted: true, notFound: true };
+    }
+    return { deleted: false, reason: `Identity Toolkit delete failed (${delResp.status}): ${txt.slice(0, 140)}` };
+  } catch (err) {
+    return {
+      deleted: false,
+      reason: err instanceof Error ? err.message.slice(0, 140) : 'Identity Toolkit error',
+    };
+  }
 }
 
 export function buildCallerContext(rawIdToken: string): ServerFirestoreContext {
@@ -496,7 +572,9 @@ export async function loadTenantAIContext(
   const tenantDoc = await fsGetDoc(ctx, `tenants/${tid}`);
   if (!tenantDoc) return null;
 
-  const tenantStatus = asStr(tenantDoc.status, 'active') === 'suspended' ? 'suspended' : 'active';
+  const rawStatus = asStr(tenantDoc.status, 'active');
+  const tenantStatus: ServerTenantAIContext['tenantStatus'] =
+    rawStatus === 'deleted' ? 'deleted' : rawStatus === 'suspended' ? 'suspended' : 'active';
   const businessName = asStr(tenantDoc.businessName, 'SalesPilot Store');
 
   const [

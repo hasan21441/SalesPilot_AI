@@ -10,6 +10,7 @@ import { safeWriteFileAtomic } from './envConfig.ts';
 import {
   fsDeleteDoc,
   fsGetDoc,
+  fsListCollection,
   fsPatchDoc,
   getAdminContext,
   sanitizeDocId,
@@ -978,4 +979,46 @@ export function listAllSafePagesForSuperAdmin(): Array<{
       updatedAt: entry.updatedAt,
     }))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+/**
+ * Revokes all Facebook Page tokens and marks connected pages Disconnected for a tenant.
+ */
+export async function revokeAllFacebookTokensForTenant(
+  tenantId: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<number> {
+  const safeTid = sanitizeDocId(tenantId);
+  const vault = readVault();
+  const pageIds = new Set<string>();
+  for (const entry of Object.values(vault.pageIndex)) {
+    if (entry.tenantId === safeTid) pageIds.add(entry.pageId);
+  }
+  const adminCtx = ctx ?? (await getAdminContext().catch(() => null));
+  if (adminCtx) {
+    const fsPages = await fsListCollection(adminCtx, `tenants/${safeTid}/facebookPages`, 50).catch(() => []);
+    for (const fp of fsPages) {
+      const pid = typeof fp.pageId === 'string' ? fp.pageId.trim() : String(fp.__id || '');
+      if (pid) pageIds.add(pid);
+    }
+  }
+  let count = 0;
+  for (const pageId of pageIds) {
+    await disconnectPageTokenWithFirestore(safeTid, pageId, adminCtx).catch(() => null);
+    if (adminCtx) {
+      await fsPatchDoc(
+        adminCtx,
+        `tenants/${safeTid}/facebookPages/${sanitizeDocId(pageId)}`,
+        {
+          connectionStatus: 'Disconnected',
+          aiAgentEnabled: false,
+          tokenSecretReference: '',
+          updatedAt: new Date().toISOString(),
+        },
+        ['connectionStatus', 'aiAgentEnabled', 'tokenSecretReference', 'updatedAt']
+      ).catch(() => {});
+    }
+    count++;
+  }
+  return count;
 }

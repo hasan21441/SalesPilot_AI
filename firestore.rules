@@ -27,13 +27,33 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function isAdmin() {
+    function isSuperAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.get('superAdmin', false) == true
-        || request.auth.token.get('admin', false) == true
+        request.auth.token.email == 'rahmanhasanur01@gmail.com'
+        || request.auth.token.get('superAdmin', false) == true
         || request.auth.token.get('role', '') == 'super_admin'
-        || request.auth.token.email == 'rahmanhasanur01@gmail.com'
-        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        || (exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+            && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'super_admin') == 'super_admin')
+      );
+    }
+
+    function canManageAdmin() {
+      return isSuperAdmin() || (
+        isVerifiedUser() && (
+          request.auth.token.get('admin', false) == true
+          || request.auth.token.get('role', '') == 'admin'
+          || (exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+              && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.get('role', 'super_admin') in ['super_admin', 'admin'])
+        )
+      );
+    }
+
+    function isAdmin() {
+      return canManageAdmin() || (
+        isVerifiedUser() && (
+          request.auth.token.get('role', '') == 'support_admin'
+          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        )
       );
     }
 
@@ -49,23 +69,31 @@ service cloud.firestore {
       return data.uid is string && data.uid == adminUid && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 180
         && data.label is string && data.label.size() <= 80
+        && (!('role' in data) || data.role in ['super_admin', 'admin', 'support_admin'])
         && data.addedBy is string && data.addedBy == request.auth.uid && isValidId(data.addedBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidUserProfile(data, userId) {
-      return data.uid is string && data.uid == userId && data.uid == request.auth.uid && isValidId(data.uid)
+    function isValidUserProfileShape(data, userId) {
+      return data.uid is string && data.uid == userId && isValidId(data.uid)
         && data.tenantId is string && data.tenantId == userId && isValidId(data.tenantId)
         && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
         && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 160
         && data.email is string && data.email.size() <= 180
         && data.phone is string && data.phone.size() <= 32
         && data.role == 'owner'
-        && data.status in ['active', 'suspended']
+        && data.status in ['active', 'suspended', 'deleted']
+        && (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 64))
+        && (!('permanentlyDeleted' in data) || data.permanentlyDeleted is bool)
         && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return isValidUserProfileShape(data, userId)
+        && data.uid == request.auth.uid;
     }
 
     function isValidTenantProfileShape(data, tenantId) {
@@ -77,8 +105,21 @@ service cloud.firestore {
         && data.phone is string && data.phone.size() <= 32
         && data.planId in ['starter', 'growth', 'business']
         && (!('subscriptionPlan' in data) || data.subscriptionPlan in ['starter', 'growth', 'business'])
-        && (!('status' in data) || data.status in ['active', 'suspended'])
-        && data.availableCredits is int && data.availableCredits >= 0 && data.availableCredits <= 1000000
+        && (!('subscriptionPlanId' in data) || (data.subscriptionPlanId is string && data.subscriptionPlanId.size() <= 64))
+        && (!('subscriptionPlanName' in data) || (data.subscriptionPlanName is string && data.subscriptionPlanName.size() <= 80))
+        && (!('subscriptionStatus' in data) || data.subscriptionStatus in ['active', 'pending', 'expired', 'cancelled', 'suspended'])
+        && (!('subscriptionBillingCycle' in data) || data.subscriptionBillingCycle in ['monthly', 'yearly'])
+        && (!('subscriptionStartedAt' in data) || (data.subscriptionStartedAt is string && data.subscriptionStartedAt.size() <= 64))
+        && (!('subscriptionExpiresAt' in data) || (data.subscriptionExpiresAt is string && data.subscriptionExpiresAt.size() <= 64))
+        && (!('maxFacebookPages' in data) || (data.maxFacebookPages is int && data.maxFacebookPages >= 1 && data.maxFacebookPages <= 500))
+        && (!('aiMonthlyLimit' in data) || (data.aiMonthlyLimit is int && data.aiMonthlyLimit >= 0 && data.aiMonthlyLimit <= 10000000))
+        && (!('status' in data) || data.status in ['active', 'suspended', 'deleted'])
+        && (!('deletedAt' in data) || (data.deletedAt is string && data.deletedAt.size() <= 64))
+        && (!('deletedBy' in data) || (data.deletedBy is string && data.deletedBy.size() <= 180))
+        && (!('deleteReason' in data) || (data.deleteReason is string && data.deleteReason.size() <= 300))
+        && (!('permanentlyDeleted' in data) || data.permanentlyDeleted is bool)
+        && (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 400))
+        && data.availableCredits is int && data.availableCredits >= 0 && data.availableCredits <= 10000000
         && (!('totalBonusCredits' in data) || (data.totalBonusCredits is int && data.totalBonusCredits >= 0 && data.totalBonusCredits <= 10000000))
         && (!('unlimitedAI' in data) || data.unlimitedAI is bool)
         && (!('unlimitedAIUntil' in data) || (data.unlimitedAIUntil is string && data.unlimitedAIUntil.size() <= 64))
@@ -439,34 +480,65 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    match /manualTxDirectory/{txHash} {
+      allow get, list: if isAdmin();
+      allow create: if isVerifiedUser()
+        && isValidId(txHash)
+        && incoming().txHash == txHash
+        && incoming().tenantId == request.auth.uid
+        && incoming().paymentId is string && isValidId(incoming().paymentId)
+        && incoming().createdAt == request.time
+        && incoming().keys().hasAll(['txHash', 'paymentId', 'tenantId', 'createdAt'])
+        && incoming().keys().hasOnly(['txHash', 'paymentId', 'tenantId', 'createdAt']);
+      allow update, delete: if false;
+    }
+
     match /systemConfig/{configId} {
       allow get: if isValidId(configId) && (
-        (isSignedIn() && configId == 'creditPackages')
-        || (isAdmin() && (configId == 'platformSettings' || configId == 'pageAIOverrides' || configId == 'aiProviderSettings' || configId == 'creditPricing' || configId == 'salesAgentConfig'))
+        (isSignedIn() && configId in ['creditPackages', 'subscriptionPlans', 'manualBillingConfig'])
+        || (isAdmin() && configId in ['platformSettings', 'pageAIOverrides', 'aiProviderSettings', 'creditPricing', 'salesAgentConfig', 'adminNotificationsState'])
       );
       allow list: if false;
-      allow write: if false;
+      allow create, update: if isValidId(configId) && (
+        (canManageAdmin() && configId in ['creditPackages', 'subscriptionPlans', 'manualBillingConfig', 'creditPricing', 'pageAIOverrides', 'adminNotificationsState'])
+        || (isSuperAdmin() && configId in ['platformSettings', 'aiProviderSettings', 'salesAgentConfig'])
+      );
+      allow delete: if false;
     }
 
     match /systemConfigSecrets/{secretId} {
       allow read, write: if false;
     }
 
-    // ---- Phase 8: Immutable Super Admin Audit Logs (Server Write-Only, Admin Read-Only) ----
+    // ---- Phase 8: Immutable Super Admin Audit Logs (Server/Admin Create-Only, Admin Read-Only) ----
     match /auditLogs/{logId} {
       allow get: if isValidId(logId) && isAdmin();
       allow list: if isAdmin();
-      allow write: if false;
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && incoming().logId == logId
+        && incoming().adminId == request.auth.uid
+        && incoming().adminEmail is string && incoming().adminEmail.size() <= 180
+        && incoming().action is string && incoming().action.size() >= 1 && incoming().action.size() <= 120
+        && incoming().targetType is string && incoming().targetType.size() >= 1 && incoming().targetType.size() <= 80
+        && incoming().targetId is string && incoming().targetId.size() <= 160
+        && incoming().reason is string && incoming().reason.size() <= 500
+        && incoming().timestamp is timestamp
+        && incoming().keys().hasAll(['logId', 'adminId', 'adminEmail', 'action', 'targetType', 'targetId', 'reason', 'timestamp']);
+      allow update, delete: if false;
     }
 
-    // ---- Super Admin Inbox: Human Support & Plan Upgrade Requests (Server Write-Only, Admin Read-Only) ----
+    // ---- Super Admin Inbox: Human Support & Plan Upgrade Requests ----
     match /supportRequests/{ticketId} {
       allow get: if isValidId(ticketId) && isAdmin();
       allow list: if isAdmin();
-      allow write: if false;
+      allow create: if false;
+      allow update: if isValidId(ticketId) && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'handledBy', 'updatedAt']);
+      allow delete: if false;
     }
 
-    // ---- Authorized Platform Admins ----
+    // ---- Authorized Platform Admins (Strict Super Admin RBAC) ----
     match /admins/{adminUid} {
       allow get: if isValidId(adminUid) && (
         (isSignedIn() && request.auth.uid == adminUid)
@@ -474,22 +546,31 @@ service cloud.firestore {
       );
       allow list: if isAdmin();
 
-      allow create: if isAdmin()
+      allow create: if isSuperAdmin()
         && isValidId(adminUid)
         && isValidAdminRecord(incoming(), adminUid)
         && incoming().keys().hasAll(['uid', 'email', 'label', 'addedBy', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['uid', 'email', 'label', 'addedBy', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'email', 'label', 'role', 'addedBy', 'createdAt', 'updatedAt'])
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if false;
-
-      allow delete: if isAdmin()
+      allow update: if isSuperAdmin()
         && isValidId(adminUid)
-        && adminUid != request.auth.uid;
+        && adminUid != request.auth.uid
+        && existing().email != 'rahmanhasanur01@gmail.com'
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && (!('role' in incoming()) || incoming().role in ['super_admin', 'admin', 'support_admin'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'label', 'updatedAt']);
+
+      allow delete: if isSuperAdmin()
+        && isValidId(adminUid)
+        && adminUid != request.auth.uid
+        && existing().email != 'rahmanhasanur01@gmail.com';
     }
 
-    // ---- User Profiles (strictly owner-only, immutable role/tenantId/status/email) ----
+    // ---- User Profiles ----
     match /users/{userId} {
       allow get: if isValidId(userId) && (
         (isSignedIn() && request.auth.uid == userId)
@@ -511,18 +592,24 @@ service cloud.firestore {
 
       allow update: if isVerifiedUser()
         && isValidId(userId)
-        && isValidUserProfile(incoming(), userId)
-        && existing().uid == request.auth.uid
         && incoming().uid == existing().uid
         && incoming().tenantId == existing().tenantId
         && incoming().role == existing().role
-        && incoming().status == existing().status
-        && incoming().email == existing().email
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && (!('lastLoginAt' in incoming()) || incoming().lastLoginAt == request.time || ('lastLoginAt' in existing() && incoming().lastLoginAt == existing().lastLoginAt))
-        && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'businessName', 'phone', 'lastLoginAt', 'updatedAt'])
-        && isTenantOwner(userId);
+        && (
+          (isValidUserProfile(incoming(), userId)
+            && existing().uid == request.auth.uid
+            && incoming().status == existing().status
+            && incoming().email == existing().email
+            && (!('lastLoginAt' in incoming()) || incoming().lastLoginAt == request.time || ('lastLoginAt' in existing() && incoming().lastLoginAt == existing().lastLoginAt))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'businessName', 'phone', 'lastLoginAt', 'updatedAt'])
+            && isTenantOwner(userId))
+          ||
+          (isValidUserProfileShape(incoming(), userId)
+            && canManageAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'businessName', 'phone', 'status', 'deletedAt', 'permanentlyDeleted', 'email', 'updatedAt']))
+        );
 
       allow delete: if false;
     }
@@ -563,8 +650,8 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'businessName', 'phone', 'lastLoginAt', 'updatedAt']))
           ||
           (isValidTenantProfileShape(incoming(), tenantId)
-            && isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['planId', 'subscriptionPlan', 'balanceBdt', 'status', 'unlimitedAI', 'unlimitedAIUntil', 'updatedAt']))
+            && canManageAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'businessName', 'email', 'phone', 'planId', 'subscriptionPlan', 'subscriptionPlanId', 'subscriptionPlanName', 'subscriptionStatus', 'subscriptionBillingCycle', 'subscriptionStartedAt', 'subscriptionExpiresAt', 'maxFacebookPages', 'aiMonthlyLimit', 'availableCredits', 'totalBonusCredits', 'balanceBdt', 'status', 'deletedAt', 'deletedBy', 'deleteReason', 'permanentlyDeleted', 'adminNote', 'unlimitedAI', 'unlimitedAIUntil', 'updatedAt']))
         );
 
       allow delete: if false;
@@ -603,6 +690,10 @@ service cloud.firestore {
               && existing().ownerId == request.auth.uid
               && incoming().diff(existing()).affectedKeys().hasOnly(['totalPages', 'totalConversations', 'totalOrders', 'updatedAt'])
               && isTenantOwner(tenantId))
+            ||
+            (isValidOverviewStatsShape(incoming(), tenantId)
+              && canManageAdmin()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['availableCredits', 'updatedAt']))
           );
 
         allow delete: if false;
@@ -635,7 +726,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['productName', 'productDescription', 'name', 'sku', 'category', 'description', 'regularPrice', 'discountPrice', 'costPrice', 'productImages', 'deliveryCharge', 'deliveryChargeInside', 'deliveryChargeOutside', 'stockStatus', 'stockQuantity', 'stockQty', 'isActive', 'imageUrl', 'accentTone', 'updatedAtLabel', 'updatedAt'])
           && isTenantOwner(tenantId);
 
-        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(productId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+        allow delete: if isValidId(tenantId) && isValidId(productId) && (
+          (isVerifiedUser() && existing().ownerId == request.auth.uid && isTenantOwner(tenantId))
+          || isSuperAdmin()
+        );
       }
 
       // ---- FAQs Subcollection (owner-only) ----
@@ -666,7 +760,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['question', 'answer', 'category', 'updatedAt'])
           && isTenantOwner(tenantId);
 
-        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(faqId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+        allow delete: if isValidId(tenantId) && isValidId(faqId) && (
+          (isVerifiedUser() && existing().ownerId == request.auth.uid && isTenantOwner(tenantId))
+          || isSuperAdmin()
+        );
       }
 
       // ---- Structured Knowledge Base Documents ----
@@ -797,7 +894,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'handle', 'connected', 'aiEnabled', 'inboxReplyEnabled', 'commentReplyEnabled', 'commentReplyLocked', 'statusNote', 'updatedAt'])
           && isTenantOwner(tenantId);
 
-        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(channelId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+        allow delete: if isValidId(tenantId) && isValidId(channelId) && (
+          (isVerifiedUser() && existing().ownerId == request.auth.uid && isTenantOwner(tenantId))
+          || isSuperAdmin()
+        );
       }
 
       // ---- Connected Facebook Pages Metadata Subcollection (Phase 4, Zero Raw/Encrypted Tokens) ----
@@ -816,18 +916,23 @@ service cloud.firestore {
           && incoming().keys().hasOnly(['pageId', 'pageName', 'pagePicture', 'pageCategory', 'connectedBy', 'tenantId', 'ownerId', 'connectionStatus', 'grantedPermissions', 'pageTasks', 'tokenSecretReference', 'tokenExpiresAt', 'lastTokenValidationAt', 'aiAgentEnabled', 'connectedAt', 'updatedAt'])
           && isTenantOwner(tenantId);
 
-        allow update: if isVerifiedUser()
-          && isValidId(tenantId)
-          && isValidId(pageId)
-          && isValidFacebookPage(incoming(), tenantId, pageId)
-          && existing().ownerId == request.auth.uid
-          && incoming().pageId == existing().pageId
-          && incoming().tenantId == existing().tenantId
-          && incoming().ownerId == existing().ownerId
-          && incoming().connectedBy == existing().connectedBy
-          && incoming().connectedAt == existing().connectedAt
-          && incoming().diff(existing()).affectedKeys().hasOnly(['pageName', 'pagePicture', 'pageCategory', 'connectionStatus', 'grantedPermissions', 'pageTasks', 'tokenSecretReference', 'tokenExpiresAt', 'lastTokenValidationAt', 'aiAgentEnabled', 'updatedAt'])
-          && isTenantOwner(tenantId);
+        allow update: if isValidId(tenantId) && isValidId(pageId) && (
+          (isVerifiedUser()
+            && isValidFacebookPage(incoming(), tenantId, pageId)
+            && existing().ownerId == request.auth.uid
+            && incoming().pageId == existing().pageId
+            && incoming().tenantId == existing().tenantId
+            && incoming().ownerId == existing().ownerId
+            && incoming().connectedBy == existing().connectedBy
+            && incoming().connectedAt == existing().connectedAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['pageName', 'pagePicture', 'pageCategory', 'connectionStatus', 'grantedPermissions', 'pageTasks', 'tokenSecretReference', 'tokenExpiresAt', 'lastTokenValidationAt', 'aiAgentEnabled', 'updatedAt'])
+            && isTenantOwner(tenantId))
+          ||
+          (isSuperAdmin()
+            && incoming().pageId == existing().pageId
+            && incoming().tenantId == existing().tenantId
+            && incoming().diff(existing()).affectedKeys().hasOnly(['connectionStatus', 'aiAgentEnabled', 'tokenSecretReference', 'updatedAt']))
+        );
 
         allow delete: if false;
       }
@@ -912,7 +1017,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['pageId', 'pageName', 'enabled', 'selectedPostIds', 'publicReplyEnabled', 'publicReplyTemplate', 'privateReplyEnabled', 'privateReplyTemplate', 'aiReplyEnabled', 'keywordRules', 'fallbackPublicReply', 'fallbackPrivateReply', 'updatedAt'])
           && isTenantOwner(tenantId);
 
-        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(automationId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+        allow delete: if isValidId(tenantId) && isValidId(automationId) && (
+          (isVerifiedUser() && existing().ownerId == request.auth.uid && isTenantOwner(tenantId))
+          || isSuperAdmin()
+        );
       }
 
       // ---- Server-Only Comment Deduplication Records (Strict Deny-All for Clients) ----
@@ -927,14 +1035,17 @@ service cloud.firestore {
         allow write: if false;
       }
 
-      // ---- Phase 7: Credit Management & Payment Records (STRICT Owner Read-Only; Server Transaction Write-Only) ----
+      // ---- Phase 7: Credit Management & Payment Records (Owner Read-Only; Operational Admin Transaction Write) ----
       match /billing/{docId} {
         allow get: if isValidId(tenantId) && isValidId(docId) && docId == 'credits' && (
           (isSignedIn() && request.auth.uid == tenantId && (resource == null || existing().ownerId == request.auth.uid))
           || isAdmin()
         );
         allow list: if false;
-        allow write: if false;
+        allow create, update: if isValidId(tenantId) && docId == 'credits' && canManageAdmin()
+          && incoming().tenantId == tenantId
+          && incoming().availableCredits is int && incoming().availableCredits >= 0;
+        allow delete: if false;
       }
 
       match /creditTransactions/{transactionId} {
@@ -943,7 +1054,13 @@ service cloud.firestore {
           || isAdmin()
         );
         allow list: if (isSignedIn() && request.auth.uid == tenantId && resource.data.ownerId == request.auth.uid) || isAdmin();
-        allow write: if false;
+        allow create: if isValidId(tenantId) && isValidId(transactionId) && canManageAdmin()
+          && incoming().transactionId == transactionId
+          && incoming().tenantId == tenantId
+          && incoming().balanceBefore is int && incoming().balanceBefore >= 0
+          && incoming().balanceAfter is int && incoming().balanceAfter >= 0
+          && incoming().type in ['purchase', 'deduction', 'refund', 'adjustment', 'manual_recharge', 'admin_deduction', 'bonus_credit', 'ai_usage', 'subscription_allocation'];
+        allow update, delete: if false;
       }
 
       match /payments/{paymentId} {
@@ -952,7 +1069,40 @@ service cloud.firestore {
           || isAdmin()
         );
         allow list: if (isSignedIn() && request.auth.uid == tenantId && resource.data.ownerId == request.auth.uid) || isAdmin();
-        allow write: if false;
+        allow create: if isValidId(tenantId) && isValidId(paymentId)
+          && incoming().paymentId == paymentId
+          && incoming().tenantId == tenantId
+          && incoming().currency == 'BDT'
+          && incoming().amount is number && incoming().amount >= 0
+          && incoming().credits is int && incoming().credits >= 0
+          && (
+            (isVerifiedUser()
+              && request.auth.uid == tenantId
+              && incoming().ownerId == request.auth.uid
+              && incoming().paymentStatus == 'pending'
+              && incoming().gateway in ['bkash_manual', 'nagad_manual', 'bank_manual', 'uddoktapay', 'bkash']
+              && isTenantOwner(tenantId))
+            || canManageAdmin()
+          );
+        allow update: if isValidId(tenantId) && isValidId(paymentId) && canManageAdmin()
+          && existing().paymentStatus != 'completed'
+          && incoming().paymentId == existing().paymentId
+          && incoming().tenantId == existing().tenantId
+          && incoming().paymentStatus in ['pending', 'processing', 'completed', 'rejected', 'failed', 'cancelled', 'expired'];
+        allow delete: if false;
+      }
+
+      match /subscriptions/{subId} {
+        allow get: if isValidId(tenantId) && isValidId(subId) && (
+          (isSignedIn() && request.auth.uid == tenantId && (resource == null || existing().tenantId == tenantId))
+          || isAdmin()
+        );
+        allow list: if (isSignedIn() && request.auth.uid == tenantId && resource.data.tenantId == tenantId) || isAdmin();
+        allow create, update: if isValidId(tenantId) && isValidId(subId) && canManageAdmin()
+          && incoming().subscriptionId == subId
+          && incoming().tenantId == tenantId
+          && incoming().status in ['active', 'pending', 'expired', 'cancelled', 'suspended'];
+        allow delete: if false;
       }
 
       match /creditReconciliation/{recId} {
@@ -1059,7 +1209,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['customerName', 'phone', 'email', 'interestedProducts', 'budget', 'requirements', 'conversationSummary', 'status', 'intentScore', 'priority', 'objectionTags', 'optedOut', 'optedOutAt', 'followUpStatus', 'nextFollowUpAt', 'notes', 'updatedAt'])
           && isTenantOwner(tenantId);
 
-        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(leadId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+        allow delete: if isValidId(tenantId) && isValidId(leadId) && (
+          (isVerifiedUser() && existing().ownerId == request.auth.uid && isTenantOwner(tenantId))
+          || isSuperAdmin()
+        );
       }
 
       match /followUps/{followUpId} {
@@ -1101,7 +1254,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'scheduledAt', 'messageTemplate', 'optOutReason', 'updatedAt'])
           && isTenantOwner(tenantId);
 
-        allow delete: if isVerifiedUser() && isValidId(tenantId) && isValidId(followUpId) && existing().ownerId == request.auth.uid && isTenantOwner(tenantId);
+        allow delete: if isValidId(tenantId) && isValidId(followUpId) && (
+          (isVerifiedUser() && existing().ownerId == request.auth.uid && isTenantOwner(tenantId))
+          || isSuperAdmin()
+        );
       }
 
       match /salesEvents/{eventId} {

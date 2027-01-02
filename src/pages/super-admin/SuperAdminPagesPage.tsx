@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Facebook, Power, RefreshCw, Search, ShieldCheck } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { useSuperAdminIdentity } from '../../components/super-admin/SuperAdminLayout';
 import {
   fetchSuperAdminPages,
   togglePageAIKillSwitch,
@@ -10,6 +11,7 @@ import { MetaChannelReadinessPanel } from '../../components/social/MetaChannelRe
 
 export function SuperAdminPagesPage() {
   const { user, language, showToast } = useApp();
+  const { canOperate } = useSuperAdminIdentity();
   const bn = language === 'bn';
 
   const [pages, setPages] = useState<SuperAdminPageRow[]>([]);
@@ -81,10 +83,10 @@ export function SuperAdminPagesPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900">
+          <h1 className="text-2xl font-bold text-gray-900 dark:text-zinc-100">
             {bn ? 'সংযুক্ত Facebook পেজসমূহ' : 'Connected Facebook Pages'}
           </h1>
-          <p className="text-sm text-gray-500 mt-1 flex items-center gap-1.5">
+          <p className="text-sm text-gray-500 dark:text-zinc-400 mt-1 flex items-center gap-1.5">
             <ShieldCheck size={14} className="text-emerald-600" />
             <span>
               {bn
@@ -96,14 +98,14 @@ export function SuperAdminPagesPage() {
         <button
           type="button"
           onClick={() => void load()}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-sm font-medium text-gray-700"
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-gray-50 dark:hover:bg-zinc-800 text-sm font-medium text-gray-700 dark:text-zinc-200"
         >
           <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
           <span>{bn ? 'রিফ্রেশ' : 'Refresh'}</span>
         </button>
       </div>
 
-      <div className="bg-white rounded-2xl border border-gray-200/90 p-4">
+      <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-gray-200/90 dark:border-zinc-800 p-4">
         <div className="relative max-w-md">
           <Search size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
           <input
@@ -111,20 +113,20 @@ export function SuperAdminPagesPage() {
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={bn ? 'পেজের নাম, Page ID বা ক্লায়েন্ট...' : 'Search page name, ID, or client...'}
-            className="w-full pl-9 pr-3 py-2 rounded-xl border border-gray-200 text-sm outline-none focus:border-[#D9571A]"
+            className="w-full pl-9 pr-3 py-2 rounded-xl border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm outline-none focus:border-[#D9571A]"
           />
         </div>
       </div>
 
       {error && (
-        <div className="bg-rose-50 border border-rose-200 rounded-2xl px-4 py-3 text-sm text-rose-700">
+        <div className="bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 rounded-2xl px-4 py-3 text-sm text-rose-700 dark:text-rose-300">
           {error}
         </div>
       )}
 
-      <div className="bg-white rounded-2xl border border-gray-200/90 overflow-x-auto">
+      <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-gray-200/90 dark:border-zinc-800 overflow-x-auto">
         <table className="w-full text-sm text-left min-w-[820px]">
-          <thead className="bg-gray-50 border-b border-gray-200/80 text-xs text-gray-500 uppercase">
+          <thead className="bg-gray-50 dark:bg-zinc-800/70 border-b border-gray-200/80 dark:border-zinc-800 text-xs text-gray-500 dark:text-zinc-400 uppercase">
             <tr>
               <th className="px-4 py-3">{bn ? 'পেজ' : 'Page'}</th>
               <th className="px-4 py-3">{bn ? 'ক্লায়েন্ট' : 'Tenant'}</th>
@@ -134,7 +136,7 @@ export function SuperAdminPagesPage() {
               <th className="px-4 py-3 text-right">{bn ? 'জরুরি কিল-সুইচ' : 'Kill-Switch'}</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-gray-100">
+          <tbody className="divide-y divide-gray-100 dark:divide-zinc-800">
             {loading ? (
               <tr>
                 <td colSpan={6} className="px-4 py-10 text-center text-gray-400">
@@ -185,25 +187,29 @@ export function SuperAdminPagesPage() {
                     )}
                   </td>
                   <td className="px-4 py-3 text-right">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTargetPage(p);
-                        setReason('');
-                      }}
-                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                        p.aiDisabledByAdmin
-                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                          : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200'
-                      }`}
-                    >
-                      <Power size={13} />
-                      <span>
-                        {p.aiDisabledByAdmin
-                          ? bn ? 'পুনরায় চালু' : 'Re-enable AI'
-                          : bn ? 'জরুরি বন্ধ' : 'Disable AI'}
-                      </span>
-                    </button>
+                    {canOperate ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTargetPage(p);
+                          setReason('');
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                          p.aiDisabledByAdmin
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                            : 'bg-rose-50 dark:bg-rose-950/60 hover:bg-rose-100 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                        }`}
+                      >
+                        <Power size={13} />
+                        <span>
+                          {p.aiDisabledByAdmin
+                            ? bn ? 'পুনরায় চালু' : 'Re-enable AI'
+                            : bn ? 'জরুরি বন্ধ' : 'Disable AI'}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="text-xs text-gray-400">Read-only</span>
+                    )}
                   </td>
                 </tr>
               ))

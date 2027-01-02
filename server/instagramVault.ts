@@ -675,3 +675,20 @@ export async function resolveInstagramForWebhookWithFirestore(
       entry.connectionStatus === 'Connected' ? Boolean(entry.aiAgentEnabled) : false,
   };
 }
+
+/**
+ * Revokes all Instagram Business tokens and disconnects accounts for a tenant.
+ */
+export async function revokeAllInstagramTokensForTenant(
+  tenantId: string,
+  ctx?: ServerFirestoreContext | null
+): Promise<number> {
+  const safeTid = sanitizeDocId(tenantId);
+  const accounts = await listSafeInstagramAccountsForTenantWithFirestore(safeTid, ctx).catch(() => []);
+  let count = 0;
+  for (const acc of accounts) {
+    await disconnectInstagramAccountWithFirestore(safeTid, acc.igUserId, ctx).catch(() => null);
+    count++;
+  }
+  return count;
+}

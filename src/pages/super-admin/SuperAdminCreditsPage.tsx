@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useApp } from '../../context/AppContext';
+import { useSuperAdminIdentity } from '../../components/super-admin/SuperAdminLayout';
 import {
   adjustTenantCredits,
   downloadCreditsLedgerCsv,
@@ -81,6 +82,7 @@ const DEFAULT_PRICING: CreditPricingSettings = {
 
 export function SuperAdminCreditsPage() {
   const { user, language, showToast } = useApp();
+  const { canOperate } = useSuperAdminIdentity();
   const bn = language === 'bn';
 
   const [activeTab, setActiveTab] = useState<'ledger' | 'pricing'>('ledger');
@@ -306,29 +308,31 @@ export function SuperAdminCreditsPage() {
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold text-gray-900">
+          <h1 className="text-2xl font-bold text-gray-900 dark:text-zinc-100">
             {bn ? 'ক্রেডিট ম্যানেজমেন্ট ও প্রাইসিং' : 'Credit Management & Pricing'}
           </h1>
-          <p className="text-sm text-gray-500 mt-1">
+          <p className="text-sm text-gray-500 dark:text-zinc-400 mt-1">
             {bn
               ? 'সকল ম্যানুয়াল ক্রেডিট পরিবর্তন সার্ভার ট্রানজ্যাকশন ও অডিট লগসহ সম্পন্ন হয় (নেগেটিভ ব্যালেন্স নিষিদ্ধ)।'
               : 'All manual adjustments run atomically server-side with audit logs (negative balances blocked).'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => openModalForTenant(tenantId || balances[0]?.tenantId || '', 'add')}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] text-white text-sm font-semibold"
-          >
-            <Plus size={15} />
-            <span>{bn ? 'ক্রেডিট / আনলিমিটেড অ্যাকশন' : 'Manage Credits'}</span>
-          </button>
+          {canOperate && (
+            <button
+              type="button"
+              onClick={() => openModalForTenant(tenantId || balances[0]?.tenantId || '', 'add')}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] text-white text-sm font-semibold"
+            >
+              <Plus size={15} />
+              <span>{bn ? 'ক্রেডিট / আনলিমিটেড অ্যাকশন' : 'Manage Credits'}</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={exporting}
             onClick={() => void handleExport()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-sm font-medium text-gray-700 disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-gray-50 dark:hover:bg-zinc-800 text-sm font-medium text-gray-700 dark:text-zinc-200 disabled:opacity-60"
           >
             <Download size={15} />
             <span>{bn ? 'CSV এক্সপোর্ট' : 'Export CSV'}</span>
@@ -336,7 +340,7 @@ export function SuperAdminCreditsPage() {
           <button
             type="button"
             onClick={() => void load()}
-            className="p-2 rounded-xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-700"
+            className="p-2 rounded-xl border border-gray-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-gray-50 dark:hover:bg-zinc-800 text-gray-700 dark:text-zinc-200"
             aria-label="Refresh"
           >
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
@@ -346,13 +350,13 @@ export function SuperAdminCreditsPage() {
 
       {/* 5 Global Credit KPIs */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
-        <div className="bg-white rounded-2xl border border-gray-200/90 p-4">
+        <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-gray-200/90 dark:border-zinc-800 p-4">
           <div className="text-xs text-gray-500 font-medium">{bn ? 'মোট বিক্রিত/রিচার্জ' : 'Total Purchased'}</div>
           <div className="text-2xl font-bold text-gray-900 tabular-nums mt-1">
             {summary.totalCreditsSold.toLocaleString('en-US')}
           </div>
         </div>
-        <div className="bg-white rounded-2xl border border-gray-200/90 p-4">
+        <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-gray-200 dark:border-zinc-800/90 p-4">
           <div className="text-xs text-amber-800 font-medium inline-flex items-center gap-1">
             <Gift size={13} />
             {bn ? 'মোট বোনাস' : 'Total Bonus'}
@@ -471,20 +475,26 @@ export function SuperAdminCreditsPage() {
                         )}
                       </td>
                       <td className="px-4 py-2.5 text-right space-x-2 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openModalForTenant(b.tenantId, 'add')}
-                          className="text-xs font-semibold text-[#D9571A] hover:underline"
-                        >
-                          {bn ? 'সমন্বয়' : 'Adjust'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => openModalForTenant(b.tenantId, 'unlimited_ai')}
-                          className="text-xs font-semibold text-purple-700 hover:underline"
-                        >
-                          Unlimited
-                        </button>
+                        {canOperate ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => openModalForTenant(b.tenantId, 'add')}
+                              className="text-xs font-semibold text-[#D9571A] hover:underline"
+                            >
+                              {bn ? 'সমন্বয়' : 'Adjust'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openModalForTenant(b.tenantId, 'unlimited_ai')}
+                              className="text-xs font-semibold text-purple-700 dark:text-purple-400 hover:underline"
+                            >
+                              Unlimited
+                            </button>
+                          </>
+                        ) : (
+                          <span className="text-xs text-gray-400">Read-only</span>
+                        )}
                       </td>
                     </tr>
                   ))
@@ -801,13 +811,15 @@ export function SuperAdminCreditsPage() {
                 ? 'ডিফল্ট কনফিগারেশন সক্রিয়'
                 : 'Using default configuration'}
             </div>
-            <button
-              type="submit"
-              disabled={savingPricing}
-              className="px-5 py-2.5 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] disabled:opacity-60 text-white text-sm font-semibold"
-            >
-              {savingPricing ? (bn ? 'সেভ হচ্ছে...' : 'Saving...') : bn ? 'প্রাইসিং সংরক্ষণ করুন' : 'Save Pricing'}
-            </button>
+            {canOperate && (
+              <button
+                type="submit"
+                disabled={savingPricing}
+                className="px-5 py-2.5 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] disabled:opacity-60 text-white text-sm font-semibold"
+              >
+                {savingPricing ? (bn ? 'সেভ হচ্ছে...' : 'Saving...') : bn ? 'প্রাইসিং সংরক্ষণ করুন' : 'Save Pricing'}
+              </button>
+            )}
           </div>
         </form>
       )}
@@ -891,13 +903,49 @@ export function SuperAdminCreditsPage() {
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-gray-700 mb-1">
-                  {bn ? 'অ্যাকশন ধরন' : 'Action Mode'}
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <label className="block text-xs font-medium text-gray-700 dark:text-zinc-300">
+                    {bn ? 'অ্যাকশন ধরন' : 'Action Mode'}
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('add');
+                        setAmount('1000');
+                        if (!reason) setReason('Admin quick +1000 credit recharge');
+                      }}
+                      className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold"
+                    >
+                      +1000
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('deduct');
+                        setAmount('200');
+                        if (!reason) setReason('Admin quick -200 credit deduction');
+                      }}
+                      className="px-2 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-semibold"
+                    >
+                      -200
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('set');
+                        setAmount(String(selectedBalance?.availableCredits ?? 0));
+                      }}
+                      className="px-2 py-0.5 rounded bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 text-[11px] font-semibold"
+                    >
+                      {bn ? 'ব্যালেন্স সেট' : 'Set Balance'}
+                    </button>
+                  </div>
+                </div>
                 <select
                   value={mode}
                   onChange={(e) => setMode(e.target.value as AdminCreditActionMode)}
-                  className="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm bg-white outline-none focus:border-[#D9571A]"
+                  className="w-full px-3 py-2 rounded-xl border border-gray-200 dark:border-zinc-700 text-sm bg-white dark:bg-zinc-950 outline-none focus:border-[#D9571A]"
                 >
                   {(Object.keys(MODE_LABELS) as AdminCreditActionMode[]).map((k) => (
                     <option key={k} value={k}>

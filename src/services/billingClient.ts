@@ -1,10 +1,16 @@
 import { fetchWithFirebaseAuth } from '../lib/authedFetch';
 
-export type PaymentGatewayId = 'uddoktapay' | 'bkash';
+export type PaymentGatewayId =
+  | 'uddoktapay'
+  | 'bkash'
+  | 'bkash_manual'
+  | 'nagad_manual'
+  | 'bank_manual';
 export type PaymentStatus =
   | 'pending'
   | 'processing'
   | 'completed'
+  | 'rejected'
   | 'failed'
   | 'cancelled'
   | 'expired';
@@ -60,6 +66,63 @@ export interface BillingPackage {
   active: boolean;
 }
 
+export interface SubscriptionPlanConfig {
+  planId: string;
+  name: string;
+  nameBn: string;
+  monthlyPriceBdt: number;
+  yearlyPriceBdt: number;
+  includedCredits: number;
+  durationDays: number;
+  maxFacebookPages: number;
+  aiMonthlyLimit: number;
+  features: string[];
+  popular?: boolean;
+  active: boolean;
+  sortOrder: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface TenantSubscriptionSummary {
+  planId: string;
+  planName: string;
+  status: 'active' | 'pending' | 'expired' | 'cancelled' | 'suspended';
+  billingCycle: 'monthly' | 'yearly';
+  startedAt: string;
+  expiresAt: string;
+  maxFacebookPages: number;
+  aiMonthlyLimit: number;
+}
+
+export interface ManualBillingConfig {
+  manualEnabled: boolean;
+  bkash: {
+    enabled: boolean;
+    number: string;
+    accountType: 'Personal' | 'Agent' | 'Merchant';
+    accountName: string;
+  };
+  nagad: {
+    enabled: boolean;
+    number: string;
+    accountType: 'Personal' | 'Agent' | 'Merchant';
+    accountName: string;
+  };
+  bankTransfer: {
+    enabled: boolean;
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    branch: string;
+    routingNumber: string;
+  };
+  instructionsBn: string;
+  instructionsEn: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
 export interface BillingCreditBalance {
   tenantId: string;
   availableCredits: number;
@@ -92,6 +155,11 @@ export interface BillingPaymentRecord {
   tenantId: string;
   gateway: PaymentGatewayId;
   packageId: string;
+  paymentTargetType?: 'credits' | 'subscription';
+  subscriptionPlanId?: string;
+  billingCycle?: 'monthly' | 'yearly';
+  customerName?: string;
+  senderNumber?: string;
   credits: number;
   amount: number;
   currency: 'BDT';
@@ -101,6 +169,7 @@ export interface BillingPaymentRecord {
   gatewayTransactionId: string;
   paymentStatus: PaymentStatus;
   statusReason: string;
+  rejectionReason?: string;
   verifiedAt: string;
   createdAt: string;
   updatedAt: string;
@@ -126,6 +195,9 @@ export interface BillingSummaryResponse {
   transactions: BillingCreditTransaction[];
   payments: BillingPaymentRecord[];
   packages: BillingPackage[];
+  manualConfig?: ManualBillingConfig;
+  subscriptionPlans?: SubscriptionPlanConfig[];
+  subscription?: TenantSubscriptionSummary;
   gateways: GatewayReadiness;
   adminFirestoreConfigured: boolean;
   lowCreditThreshold: number;
@@ -264,4 +336,48 @@ export async function fetchUserAIUsage(): Promise<{
     throw new Error(data.error || 'AI ব্যবহারের ইতিহাস লোড করা যায়নি।');
   }
   return data;
+}
+
+export async function submitManualBillingPayment(params: {
+  method: 'bkash_manual' | 'nagad_manual' | 'bank_manual';
+  paymentTargetType: 'credits' | 'subscription';
+  packageId?: string;
+  subscriptionPlanId?: string;
+  billingCycle?: 'monthly' | 'yearly';
+  customerName: string;
+  senderNumber: string;
+  txId: string;
+}): Promise<{
+  ok: boolean;
+  paymentId?: string;
+  paymentReference?: string;
+  amount?: number;
+  credits?: number;
+  error?: string;
+  code?: string;
+}> {
+  const resp = await fetchWithFirebaseAuth(
+    '/api/billing/manual-submit',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    { notSignedInMessage: BILLING_LOGIN_MSG }
+  );
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.ok) {
+    return {
+      ok: false,
+      error: data.error || 'ম্যানুয়াল পেমেন্ট জমা দেওয়া যায়নি।',
+      code: data.code,
+    };
+  }
+  return {
+    ok: true,
+    paymentId: data.paymentId,
+    paymentReference: data.paymentReference,
+    amount: data.amount,
+    credits: data.credits,
+  };
 }

@@ -159,3 +159,71 @@ export function buildCreditTransactionsCsv(rows: CsvCreditTransactionRow[]): str
   );
   return `\uFEFF${[headerLine, ...lines].join('\r\n')}`;
 }
+
+export interface CsvRevenuePaymentRow {
+  paymentId: string;
+  tenantId: string;
+  businessName?: string;
+  ownerEmail?: string;
+  customerName?: string;
+  senderNumber?: string;
+  gateway: string;
+  packageId: string;
+  paymentTargetType?: string;
+  subscriptionPlanId?: string;
+  credits: number;
+  amount: number;
+  currency: string;
+  gatewayTransactionId?: string;
+  paymentReference: string;
+  paymentStatus: string;
+  reviewedBy?: string;
+  verifiedAt?: string;
+  createdAt: string;
+}
+
+export const REVENUE_CSV_HEADERS = [
+  'Payment ID',
+  'Tenant ID',
+  'Business Name',
+  'Customer Name',
+  'Email',
+  'Method / Gateway',
+  'Target Type',
+  'Package / Plan ID',
+  'Sender Number',
+  'Transaction ID (TxID)',
+  'Amount (BDT)',
+  'Credits',
+  'Status',
+  'Reviewed By',
+  'Verified At',
+  'Submitted At',
+] as const;
+
+export function buildRevenuePaymentsCsv(rows: CsvRevenuePaymentRow[]): string {
+  const headerLine = REVENUE_CSV_HEADERS.map((h) => escapeCsvCell(h)).join(',');
+  const lines = rows.map((row) =>
+    [
+      row.paymentId,
+      row.tenantId,
+      row.businessName || '',
+      row.customerName || '',
+      row.ownerEmail || '',
+      row.gateway,
+      row.paymentTargetType || 'credits',
+      row.subscriptionPlanId || row.packageId,
+      row.senderNumber || '',
+      row.gatewayTransactionId || row.paymentReference,
+      row.amount,
+      row.credits,
+      row.paymentStatus,
+      row.reviewedBy || '',
+      row.verifiedAt || '',
+      row.createdAt,
+    ]
+      .map((cell) => escapeCsvCell(cell))
+      .join(',')
+  );
+  return `\uFEFF${[headerLine, ...lines].join('\r\n')}`;
+}

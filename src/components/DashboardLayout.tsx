@@ -20,6 +20,7 @@ import {
   RefreshCw,
   Settings,
   Share2,
+  ShieldAlert,
   ShoppingBag,
   Sparkles,
   Sun,
@@ -599,8 +600,58 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
     },
   ];
 
+  if (user && (tenant.status === 'suspended' || tenant.status === 'deleted')) {
+    const isDeleted = tenant.status === 'deleted';
+    return (
+      <div className="min-h-screen bg-[#F7F7F8] dark:bg-[#0F1218] flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white dark:bg-[#171A21] rounded-2xl border border-gray-200 dark:border-gray-800 shadow-sm p-8 text-center space-y-4">
+          <div className="w-14 h-14 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 flex items-center justify-center mx-auto">
+            <ShieldAlert size={28} />
+          </div>
+          <h1 className="text-xl font-bold text-gray-900 dark:text-white">
+            {isDeleted
+              ? language === 'bn'
+                ? 'অ্যাকাউন্ট নিষ্ক্রিয় করা হয়েছে'
+                : 'Account Deactivated'
+              : language === 'bn'
+              ? 'আপনার অ্যাকাউন্ট স্থগিত করা হয়েছে'
+              : 'Account Suspended'}
+          </h1>
+          <p className="text-sm text-gray-600 dark:text-gray-300 leading-relaxed">
+            {isDeleted
+              ? language === 'bn'
+                ? 'এই অ্যাকাউন্টটি অ্যাডমিন কর্তৃক নিষ্ক্রিয় করা হয়েছে। অ্যাকাউন্ট পুনরুদ্ধার বা তথ্যের জন্য সাপোর্টে যোগাযোগ করুন।'
+                : 'This account has been deactivated by an administrator. Contact support if you believe this is an error.'
+              : language === 'bn'
+              ? 'এই অ্যাকাউন্টটির কার্যক্রম সাময়িকভাবে স্থগিত করা হয়েছে। পুনরায় সক্রিয় করতে অনুগ্রহ করে সাপোর্টে যোগাযোগ করুন।'
+              : 'This workspace is temporarily suspended. Please contact support to restore access.'}
+          </p>
+          <div className="pt-2 flex flex-col gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                await signOutUser();
+                navigate('/login');
+              }}
+              className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#D9571A] hover:bg-[#B8420E] text-white text-sm font-semibold transition-colors"
+            >
+              <LogOut size={15} />
+              <span>{language === 'bn' ? 'লগআউট করুন' : 'Sign Out'}</span>
+            </button>
+            <AppLink
+              to="/"
+              className="text-xs text-gray-500 dark:text-gray-400 hover:underline pt-1"
+            >
+              {language === 'bn' ? 'হোমপেজে ফিরে যান' : 'Return to Home'}
+            </AppLink>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-[#F7F7F8] flex">
+    <div className="min-h-screen bg-[#F7F7F8] dark:bg-[#0F1218] flex">
       {/* Desktop Persistent Collapsible Sidebar */}
       <aside
         className={`hidden lg:block shrink-0 border-r border-gray-200/80 bg-white sticky top-0 h-screen transition-[width] duration-250 ease-out ${

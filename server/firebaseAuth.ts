@@ -274,16 +274,37 @@ export async function resolveTrustedTenantId(
       };
     };
 
-    if (docJson.fields?.status?.stringValue === 'suspended') {
+    const userStatus = docJson.fields?.status?.stringValue;
+    if (userStatus === 'suspended') {
       return { ok: false, status: 403, error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে স্থগিত করা হয়েছে।' };
+    }
+    if (userStatus === 'deleted') {
+      return { ok: false, status: 403, error: 'এই অ্যাকাউন্টটি মুছে ফেলা হয়েছে। সহায়তার জন্য অ্যাডমিনের সাথে যোগাযোগ করুন।' };
     }
 
     const profileTenantId = docJson.fields?.tenantId?.stringValue?.trim();
-    if (profileTenantId && /^[a-zA-Z0-9_-]{1,128}$/.test(profileTenantId)) {
-      return { ok: true, tenantId: profileTenantId };
+    const resolvedTid =
+      profileTenantId && /^[a-zA-Z0-9_-]{1,128}$/.test(profileTenantId) ? profileTenantId : safeUid;
+
+    // Also verify tenants/{resolvedTid} status so suspended/deleted tenants are always blocked
+    const tenantResp = await fetch(getFirestoreDocUrl(`tenants/${resolvedTid}`), {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${rawIdToken}` },
+    }).catch(() => null);
+    if (tenantResp && tenantResp.ok) {
+      const tenantJson = (await tenantResp.json()) as {
+        fields?: { status?: { stringValue?: string } };
+      };
+      const tStatus = tenantJson.fields?.status?.stringValue;
+      if (tStatus === 'suspended') {
+        return { ok: false, status: 403, error: 'আপনার অ্যাকাউন্টটি সাময়িকভাবে স্থগিত করা হয়েছে।' };
+      }
+      if (tStatus === 'deleted') {
+        return { ok: false, status: 403, error: 'এই অ্যাকাউন্টটি মুছে ফেলা হয়েছে। সহায়তার জন্য অ্যাডমিনের সাথে যোগাযোগ করুন।' };
+      }
     }
 
-    return { ok: true, tenantId: safeUid };
+    return { ok: true, tenantId: resolvedTid };
   } catch {
     return { ok: false, status: 500, error: 'প্রোফাইল তথ্য লোড করতে সমস্যা হয়েছে।' };
   }

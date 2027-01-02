@@ -30,6 +30,7 @@ import {
   saveOrderToFirestore,
   saveProductToFirestore,
   subscribeTenantOrders,
+  subscribeTenantRealtimeSync,
 } from '../services/firestoreSync';
 import { subscribeLiveConversations } from '../services/messengerClient';
 import {
@@ -451,9 +452,29 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     );
 
+    const unsubTenantSync = subscribeTenantRealtimeSync(
+      currentUser.uid,
+      (patch) => {
+        setTenant((prev) => ({
+          ...prev,
+          ...patch,
+          planId: patch.planId ?? prev.planId,
+          availableCredits:
+            typeof patch.availableCredits === 'number' ? patch.availableCredits : prev.availableCredits,
+          totalCreditsUsed:
+            typeof patch.totalCreditsUsed === 'number' ? patch.totalCreditsUsed : prev.totalCreditsUsed,
+          status: patch.status ?? prev.status,
+        }));
+      },
+      () => {
+        // Non-blocking fallback
+      }
+    );
+
     return () => {
       unsubConvs();
       unsubOrders();
+      unsubTenantSync();
     };
   }, [authLoading, currentUser?.uid, currentUser?.emailVerified, showToast]);
 

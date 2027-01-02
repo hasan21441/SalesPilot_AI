@@ -82,11 +82,17 @@ export type PaymentStatus =
   | 'pending'
   | 'processing'
   | 'completed'
+  | 'rejected'
   | 'failed'
   | 'cancelled'
   | 'expired';
 
-export type PaymentGatewayId = 'uddoktapay' | 'bkash';
+export type PaymentGatewayId =
+  | 'uddoktapay'
+  | 'bkash'
+  | 'bkash_manual'
+  | 'nagad_manual'
+  | 'bank_manual';
 
 export interface PaymentRecordDoc {
   paymentId: string;
@@ -102,6 +108,14 @@ export interface PaymentRecordDoc {
   gatewayTransactionId: string;
   paymentStatus: PaymentStatus;
   statusReason: string;
+  customerName?: string;
+  senderNumber?: string;
+  paymentTargetType?: 'credits' | 'subscription';
+  subscriptionPlanId?: string;
+  billingCycle?: 'monthly' | 'yearly';
+  rejectionReason?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
   gatewayResponseSummary?: Record<string, string | number | boolean>;
   verifiedAt: string;
   createdAt: string;
@@ -113,6 +127,7 @@ export interface CreditMutationResult {
   code:
     | 'ok'
     | 'duplicate'
+    | 'duplicate_txid'
     | 'unlimited_skipped'
     | 'insufficient_credits'
     | 'payment_not_found'
@@ -326,10 +341,21 @@ export async function listTenantPayments(
     `tenants/${tid}/payments`,
     Math.min(200, Math.max(1, maxItems))
   ).catch(() => []);
+  const normalizeGateway = (raw: unknown): PaymentGatewayId => {
+    if (
+      raw === 'bkash' ||
+      raw === 'bkash_manual' ||
+      raw === 'nagad_manual' ||
+      raw === 'bank_manual'
+    ) {
+      return raw;
+    }
+    return 'uddoktapay';
+  };
   const items: PaymentRecordDoc[] = docs.map((d) => ({
     paymentId: asStr(d.paymentId || d.__id),
     tenantId: tid,
-    gateway: d.gateway === 'bkash' ? 'bkash' : 'uddoktapay',
+    gateway: normalizeGateway(d.gateway),
     packageId: asStr(d.packageId, ''),
     credits: asNonNegInt(d.credits, 0),
     amount: Math.max(0, Number(d.amount) || 0),
@@ -342,12 +368,29 @@ export async function listTenantPayments(
       d.paymentStatus === 'pending' ||
       d.paymentStatus === 'processing' ||
       d.paymentStatus === 'completed' ||
+      d.paymentStatus === 'rejected' ||
       d.paymentStatus === 'failed' ||
       d.paymentStatus === 'cancelled' ||
       d.paymentStatus === 'expired'
         ? d.paymentStatus
         : 'pending',
     statusReason: asStr(d.statusReason, ''),
+    ...(typeof d.customerName === 'string' && d.customerName ? { customerName: d.customerName } : {}),
+    ...(typeof d.senderNumber === 'string' && d.senderNumber ? { senderNumber: d.senderNumber } : {}),
+    ...(d.paymentTargetType === 'subscription' || d.paymentTargetType === 'credits'
+      ? { paymentTargetType: d.paymentTargetType }
+      : {}),
+    ...(typeof d.subscriptionPlanId === 'string' && d.subscriptionPlanId
+      ? { subscriptionPlanId: d.subscriptionPlanId }
+      : {}),
+    ...(d.billingCycle === 'monthly' || d.billingCycle === 'yearly'
+      ? { billingCycle: d.billingCycle }
+      : {}),
+    ...(typeof d.rejectionReason === 'string' && d.rejectionReason
+      ? { rejectionReason: d.rejectionReason }
+      : {}),
+    ...(typeof d.reviewedBy === 'string' && d.reviewedBy ? { reviewedBy: d.reviewedBy } : {}),
+    ...(typeof d.reviewedAt === 'string' && d.reviewedAt ? { reviewedAt: d.reviewedAt } : {}),
     verifiedAt: asStr(d.verifiedAt, ''),
     createdAt: asStr(d.createdAt, ''),
     updatedAt: asStr(d.updatedAt, ''),
@@ -1403,7 +1446,7 @@ export async function setTenantUnlimitedAI(
 
   return withTenantCreditLock(tid, async () => {
     try {
-      return await fsRunTransaction(ctx, async (tx) => {
+      return await fsRunTransaction<{ ok: boolean; unlimitedAI: boolean; unlimitedAIUntil: string; message?: string }>(ctx, async (tx) => {
         const [billingRes, rootRes] = await Promise.all([tx.get(balPath), tx.get(rootPath)]);
         const current = normalizeCreditDoc(tid, billingRes.data, rootRes.data);
         const nowIso = new Date().toISOString();
@@ -1466,6 +1509,458 @@ export async function setTenantUnlimitedAI(
         unlimitedAI: false,
         unlimitedAIUntil: '',
         message: err instanceof Error ? err.message.slice(0, 180) : 'Failed to update unlimited AI',
+      };
+    }
+  });
+}
+
+/**
+ * Pure normalization & hashing for manual Transaction IDs to prevent duplicates globally.
+ */
+export function normalizeManualTxId(txId: string): string {
+  return txId.trim().replace(/\s+/g, '').toUpperCase().slice(0, 120);
+}
+
+export function computeManualTxHash(gateway: string, txId: string): string {
+  const norm = `${gateway.trim().toLowerCase()}:${normalizeManualTxId(txId)}`;
+  return sanitizeDocId(`tx_${crypto.createHash('sha256').update(norm).digest('hex').slice(0, 40)}`);
+}
+
+/**
+ * Submits a customer manual payment (bKash/Nagad/Bank) with atomic global TxID deduplication.
+ * Credits are NEVER granted on submission — only after verified Super Admin / Admin approval.
+ */
+export async function createManualPaymentRequest(
+  ctx: ServerFirestoreContext,
+  params: {
+    tenantId: string;
+    gateway: 'bkash_manual' | 'nagad_manual' | 'bank_manual';
+    customerName: string;
+    senderNumber: string;
+    txId: string;
+    amount: number;
+    credits: number;
+    packageId: string;
+    paymentTargetType: 'credits' | 'subscription';
+    subscriptionPlanId?: string;
+    billingCycle?: 'monthly' | 'yearly';
+  }
+): Promise<
+  | { ok: true; payment: PaymentRecordDoc }
+  | { ok: false; code: 'duplicate_txid' | 'invalid_input' | 'error'; error: string }
+> {
+  const tid = sanitizeDocId(params.tenantId);
+  const cleanTx = normalizeManualTxId(params.txId);
+  if (cleanTx.length < 4) {
+    return { ok: false, code: 'invalid_input', error: 'সঠিক Transaction ID (কমপক্ষে ৪ অক্ষর) দিন।' };
+  }
+  const txHash = computeManualTxHash(params.gateway, cleanTx);
+  const paymentId = sanitizeDocId(`mpay_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+  const nowIso = new Date().toISOString();
+  const paymentReference = `SP_MAN_${cleanTx.slice(0, 24)}_${Date.now().toString(36).toUpperCase()}`;
+
+  const paymentDoc: PaymentRecordDoc = {
+    paymentId,
+    tenantId: tid,
+    gateway: params.gateway,
+    packageId: params.packageId.slice(0, 64),
+    credits: Math.max(0, Math.trunc(params.credits)),
+    amount: Math.round(Math.max(0, params.amount) * 100) / 100,
+    currency: 'BDT',
+    paymentReference,
+    gatewayInvoiceId: '',
+    gatewayPaymentId: '',
+    gatewayTransactionId: cleanTx,
+    paymentStatus: 'pending',
+    statusReason: 'awaiting_admin_verification',
+    customerName: params.customerName.trim().slice(0, 120),
+    senderNumber: params.senderNumber.trim().slice(0, 40),
+    paymentTargetType: params.paymentTargetType,
+    ...(params.subscriptionPlanId ? { subscriptionPlanId: params.subscriptionPlanId.slice(0, 64) } : {}),
+    ...(params.billingCycle ? { billingCycle: params.billingCycle } : {}),
+    verifiedAt: '',
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+
+  try {
+    const txRes = await fsRunTransaction<{ ok: true } | { ok: false; reason: 'duplicate_txid' }>(
+      ctx,
+      async (tx) => {
+        const existingTx = await tx.get(`manualTxDirectory/${txHash}`);
+        if (existingTx.exists) {
+          return { result: { ok: false, reason: 'duplicate_txid' }, writes: [] };
+        }
+        return {
+          result: { ok: true },
+          writes: [
+            {
+              type: 'createIfAbsent',
+              docPath: `manualTxDirectory/${txHash}`,
+              data: {
+                txHash,
+                paymentId,
+                tenantId: tid,
+                createdAt: fsTimestamp(nowIso),
+              },
+            },
+            {
+              type: 'set',
+              docPath: paymentDocPath(tid, paymentId),
+              data: {
+                ...paymentDoc,
+                ownerId: tid,
+                createdAt: fsTimestamp(nowIso),
+                updatedAt: fsTimestamp(nowIso),
+              },
+            },
+          ],
+        };
+      }
+    );
+
+    if ('reason' in txRes && txRes.reason === 'duplicate_txid') {
+      return {
+        ok: false,
+        code: 'duplicate_txid',
+        error: 'এই Transaction ID ইতিমধ্যেই জমা দেওয়া হয়েছে। প্রতিটি TxID কেবল একবারই ব্যবহার করা যাবে।',
+      };
+    }
+
+    return { ok: true, payment: paymentDoc };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (/ALREADY_EXISTS|FAILED_PRECONDITION|conflict/i.test(msg)) {
+      return {
+        ok: false,
+        code: 'duplicate_txid',
+        error: 'এই Transaction ID ইতিমধ্যেই ব্যবহার করা হয়েছে।',
+      };
+    }
+    return {
+      ok: false,
+      code: 'error',
+      error: msg ? `পেমেন্ট জমা করা যায়নি: ${msg.slice(0, 120)}` : 'পেমেন্ট জমা করা যায়নি।',
+    };
+  }
+}
+
+/**
+ * Atomically approves a pending manual payment, credits the user's balance EXACTLY ONCE
+ * (if credits > 0), and marks it `completed` with reviewer metadata.
+ */
+export async function approveManualPaymentAndCredit(
+  ctx: ServerFirestoreContext,
+  params: {
+    tenantId: string;
+    paymentId: string;
+    adminId: string;
+    adminEmail: string;
+    note?: string;
+  }
+): Promise<
+  CreditMutationResult & {
+    paymentTargetType?: 'credits' | 'subscription';
+    subscriptionPlanId?: string;
+    billingCycle?: 'monthly' | 'yearly';
+    amountBdt?: number;
+    creditsAdded?: number;
+    gateway?: PaymentGatewayId;
+  }
+> {
+  const tid = sanitizeDocId(params.tenantId);
+  const pid = sanitizeDocId(params.paymentId);
+  const payPath = paymentDocPath(tid, pid);
+  const balPath = creditsDocPath(tid);
+  const rootPath = `tenants/${tid}`;
+  const overviewPath = `tenants/${tid}/stats/overview`;
+  const idempotencyKey = `manual_pay_approve_${tid}_${pid}`;
+  const transactionId = idempotencyDocId('pur', idempotencyKey);
+  const ledgerPath = txDocPath(tid, transactionId);
+
+  return withTenantCreditLock(tid, async () => {
+    try {
+      return await fsRunTransaction<
+        CreditMutationResult & {
+          paymentTargetType?: 'credits' | 'subscription';
+          subscriptionPlanId?: string;
+          billingCycle?: 'monthly' | 'yearly';
+          amountBdt?: number;
+          creditsAdded?: number;
+          gateway?: PaymentGatewayId;
+        }
+      >(ctx, async (tx) => {
+        const [payRes, txRes, billingRes, rootRes, overviewRes] = await Promise.all([
+          tx.get(payPath),
+          tx.get(ledgerPath),
+          tx.get(balPath),
+          tx.get(rootPath),
+          tx.get(overviewPath),
+        ]);
+
+        if (!payRes.exists || !payRes.data) {
+          return {
+            result: {
+              ok: false,
+              code: 'payment_not_found' as const,
+              balanceBefore: 0,
+              balanceAfter: 0,
+              transactionId,
+              message: 'পেমেন্ট রেকর্ড পাওয়া যায়নি।',
+            },
+            writes: [],
+          };
+        }
+
+        const current = normalizeCreditDoc(tid, billingRes.data, rootRes.data);
+        const currentStatus = asStr(payRes.data.paymentStatus, 'pending');
+
+        if (currentStatus === 'completed' || txRes.exists) {
+          return {
+            result: {
+              ok: true,
+              code: 'duplicate' as const,
+              balanceBefore: asNonNegInt(txRes.data?.balanceBefore, current.availableCredits),
+              balanceAfter: asNonNegInt(txRes.data?.balanceAfter, current.availableCredits),
+              transactionId,
+              message: 'এই পেমেন্টটি আগেই অনুমোদিত ও ক্রেডিট যুক্ত হয়েছে।',
+            },
+            writes: [],
+          };
+        }
+
+        if (currentStatus !== 'pending' && currentStatus !== 'processing') {
+          return {
+            result: {
+              ok: false,
+              code: 'error' as const,
+              balanceBefore: current.availableCredits,
+              balanceAfter: current.availableCredits,
+              transactionId,
+              message: `বর্তমান স্ট্যাটাস (${currentStatus}) থেকে অনুমোদন করা যাবে না।`,
+            },
+            writes: [],
+          };
+        }
+
+        const creditsToAdd = asNonNegInt(payRes.data.credits, 0);
+        const amountBdt = Math.max(0, Number(payRes.data.amount) || 0);
+        const nextBalance = current.availableCredits + creditsToAdd;
+        const nextTotalPurchased = current.totalPurchased + creditsToAdd;
+        const nowIso = new Date().toISOString();
+        const gwRaw = asStr(payRes.data.gateway, 'bkash_manual') as PaymentGatewayId;
+        const gwLabel =
+          gwRaw === 'nagad_manual'
+            ? 'Nagad Manual'
+            : gwRaw === 'bank_manual'
+            ? 'Bank Transfer'
+            : 'bKash Manual';
+        const txRef = asStr(payRes.data.gatewayTransactionId || payRes.data.paymentReference, pid);
+
+        const paymentMask = [
+          'paymentStatus',
+          'statusReason',
+          'reviewedBy',
+          'reviewedAt',
+          'verifiedAt',
+          'updatedAt',
+        ];
+        const paymentUpdate: Record<string, unknown> = {
+          paymentStatus: 'completed',
+          statusReason: params.note?.trim()
+            ? `approved: ${params.note.trim().slice(0, 180)}`
+            : 'approved_by_admin',
+          reviewedBy: params.adminEmail.slice(0, 180),
+          reviewedAt: nowIso,
+          verifiedAt: nowIso,
+          updatedAt: fsTimestamp(nowIso),
+        };
+
+        const writes: FsTxWrite[] = [
+          {
+            type: 'patch',
+            docPath: payPath,
+            expectedUpdateTime: payRes.updateTime,
+            updateMaskFields: paymentMask,
+            data: paymentUpdate,
+          },
+        ];
+
+        if (creditsToAdd > 0) {
+          writes.push(
+            {
+              type: billingRes.exists ? 'patch' : 'set',
+              docPath: balPath,
+              expectedUpdateTime: billingRes.updateTime,
+              updateMaskFields: billingRes.exists
+                ? ['availableCredits', 'totalPurchased', 'updatedAt']
+                : undefined,
+              data: billingRes.exists
+                ? {
+                    availableCredits: nextBalance,
+                    totalPurchased: nextTotalPurchased,
+                    updatedAt: fsTimestamp(nowIso),
+                  }
+                : {
+                    tenantId: tid,
+                    ownerId: tid,
+                    availableCredits: nextBalance,
+                    totalPurchased: nextTotalPurchased,
+                    totalBonusCredits: current.totalBonusCredits,
+                    totalUsed: current.totalUsed,
+                    unlimitedAI: current.unlimitedAI,
+                    unlimitedAIUntil: current.unlimitedAIUntil,
+                    createdAt: fsTimestamp(current.createdAt || nowIso),
+                    updatedAt: fsTimestamp(nowIso),
+                  },
+            },
+            {
+              type: 'createIfAbsent',
+              docPath: ledgerPath,
+              data: {
+                transactionId,
+                tenantId: tid,
+                ownerId: tid,
+                type: 'purchase',
+                amount: creditsToAdd,
+                balanceBefore: current.availableCredits,
+                balanceAfter: nextBalance,
+                description: `${gwLabel} অনুমোদিত — ${creditsToAdd} ক্রেডিট (TxID: ${txRef.slice(0, 32)})`,
+                referenceId: txRef.slice(0, 160),
+                idempotencyKey,
+                adminId: sanitizeDocId(params.adminId),
+                createdAt: fsTimestamp(nowIso),
+              },
+            }
+          );
+
+          if (rootRes.exists) {
+            writes.push({
+              type: 'patch',
+              docPath: rootPath,
+              expectedUpdateTime: rootRes.updateTime,
+              updateMaskFields: ['availableCredits', 'updatedAt'],
+              data: {
+                availableCredits: nextBalance,
+                updatedAt: fsTimestamp(nowIso),
+              },
+            });
+          }
+          if (overviewRes.exists) {
+            writes.push({
+              type: 'patch',
+              docPath: overviewPath,
+              expectedUpdateTime: overviewRes.updateTime,
+              updateMaskFields: ['availableCredits', 'updatedAt'],
+              data: {
+                availableCredits: nextBalance,
+                updatedAt: fsTimestamp(nowIso),
+              },
+            });
+          }
+        }
+
+        const targetType =
+          payRes.data.paymentTargetType === 'subscription' ? 'subscription' : 'credits';
+        const subPlanId = asStr(payRes.data.subscriptionPlanId, '');
+        const billingCycle = payRes.data.billingCycle === 'yearly' ? 'yearly' : 'monthly';
+
+        return {
+          result: {
+            ok: true,
+            code: 'ok' as const,
+            balanceBefore: current.availableCredits,
+            balanceAfter: nextBalance,
+            transactionId,
+            paymentTargetType: targetType,
+            subscriptionPlanId: subPlanId || undefined,
+            billingCycle,
+            amountBdt,
+            creditsAdded: creditsToAdd,
+            gateway: gwRaw,
+          },
+          writes,
+        };
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        code: 'error',
+        balanceBefore: 0,
+        balanceAfter: 0,
+        transactionId,
+        message: err instanceof Error ? err.message.slice(0, 180) : 'Manual approval failed',
+      };
+    }
+  });
+}
+
+/**
+ * Atomically rejects a pending payment with an explanation. NEVER grants credits or subscription.
+ */
+export async function rejectManualPayment(
+  ctx: ServerFirestoreContext,
+  params: {
+    tenantId: string;
+    paymentId: string;
+    adminEmail: string;
+    reason: string;
+  }
+): Promise<{ ok: boolean; error?: string; previousStatus?: string }> {
+  const tid = sanitizeDocId(params.tenantId);
+  const pid = sanitizeDocId(params.paymentId);
+  const payPath = paymentDocPath(tid, pid);
+  const cleanReason = params.reason.trim().slice(0, 240);
+  if (cleanReason.length < 3) {
+    return { ok: false, error: 'প্রত্যাখ্যানের সুস্পষ্ট কারণ লেখা বাধ্যতামূলক।' };
+  }
+
+  return withTenantCreditLock(tid, async () => {
+    try {
+      return await fsRunTransaction<{ ok: boolean; error?: string; previousStatus?: string }>(ctx, async (tx) => {
+        const payRes = await tx.get(payPath);
+        if (!payRes.exists || !payRes.data) {
+          return { result: { ok: false, error: 'পেমেন্ট রেকর্ড পাওয়া যায়নি।' }, writes: [] };
+        }
+        const prevStatus = asStr(payRes.data.paymentStatus, 'pending');
+        if (prevStatus === 'completed') {
+          return {
+            result: { ok: false, error: 'ইতিমধ্যেই সম্পন্ন পেমেন্ট প্রত্যাখ্যান করা যাবে না।' },
+            writes: [],
+          };
+        }
+        const nowIso = new Date().toISOString();
+        return {
+          result: { ok: true, previousStatus: prevStatus },
+          writes: [
+            {
+              type: 'patch',
+              docPath: payPath,
+              expectedUpdateTime: payRes.updateTime,
+              updateMaskFields: [
+                'paymentStatus',
+                'statusReason',
+                'rejectionReason',
+                'reviewedBy',
+                'reviewedAt',
+                'updatedAt',
+              ],
+              data: {
+                paymentStatus: 'rejected',
+                statusReason: cleanReason,
+                rejectionReason: cleanReason,
+                reviewedBy: params.adminEmail.slice(0, 180),
+                reviewedAt: nowIso,
+                updatedAt: fsTimestamp(nowIso),
+              },
+            },
+          ],
+        };
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message.slice(0, 180) : 'পেমেন্ট প্রত্যাখ্যান ব্যর্থ হয়েছে।',
       };
     }
   });

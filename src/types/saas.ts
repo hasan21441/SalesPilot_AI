@@ -32,6 +32,8 @@ export type RoutePath =
 
 export type ChannelType = 'facebook' | 'instagram' | 'whatsapp' | 'website' | 'phone';
 
+export type AdminRole = 'super_admin' | 'admin' | 'support_admin';
+
 export interface TenantProfile {
   tenantId: string;
   ownerId: string;
@@ -40,11 +42,21 @@ export interface TenantProfile {
   email: string;
   phone: string;
   planId: 'starter' | 'growth' | 'business';
+  subscriptionPlanId?: string;
+  subscriptionPlanName?: string;
+  subscriptionStatus?: 'active' | 'pending' | 'expired' | 'cancelled' | 'suspended';
+  subscriptionBillingCycle?: 'monthly' | 'yearly';
+  subscriptionExpiresAt?: string;
+  maxFacebookPages?: number;
+  aiMonthlyLimit?: number;
   availableCredits: number;
   balanceBdt: number;
   totalCreditsUsed: number;
+  unlimitedAI?: boolean;
+  unlimitedAIUntil?: string;
   currency: 'BDT';
-  status?: 'active' | 'suspended';
+  status?: 'active' | 'suspended' | 'deleted';
+  permanentlyDeleted?: boolean;
   createdAt: string;
 }
 
@@ -233,6 +245,7 @@ export interface AdminRecord {
   uid: string;
   email: string;
   label: string;
+  role?: AdminRole;
   addedBy: string;
   createdAt: string;
 }

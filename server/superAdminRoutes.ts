@@ -1,6 +1,17 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Express, Request, Response } from 'express';
-import { verifySuperAdminRequest, getAllowedSuperAdminEmails, PRIMARY_SUPER_ADMIN_EMAIL } from './superAdminAuth.ts';
+import {
+  ALL_ADMIN_ROLES,
+  OPERATIONAL_ADMIN_ROLES,
+  PRIMARY_SUPER_ADMIN_EMAIL,
+  SUPER_ADMIN_ONLY_ROLES,
+  getAllowedSuperAdminEmails,
+  normalizeAdminRole,
+  verifySuperAdminRequest,
+  type AdminRole,
+} from './superAdminAuth.ts';
 import { listAuditLogs, recordAdminAuditLog } from './auditLogService.ts';
 import {
   getPlatformSystemSettings,
@@ -11,6 +22,8 @@ import {
 } from './systemSettings.ts';
 import {
   buildCallerContext,
+  deleteFirebaseAuthUser,
+  fsDeleteDoc,
   fsGetDoc,
   fsListCollection,
   fsPatchDoc,
@@ -22,15 +35,30 @@ import {
 } from './firestoreAdmin.ts';
 import {
   applyAdminCreditAction,
+  approveManualPaymentAndCredit,
+  completePaymentAndAddCredits,
   getTenantCreditBalance,
   isTenantUnlimitedAIActive,
   listTenantCreditTransactions,
   listTenantPayments,
-  completePaymentAndAddCredits,
+  rejectManualPayment,
   setTenantUnlimitedAI,
   updatePaymentMetadata,
   type AdminCreditActionMode,
 } from './creditService.ts';
+import {
+  getManualBillingConfig,
+  saveManualBillingConfig,
+  type ManualBillingConfig,
+} from './billingConfigService.ts';
+import {
+  getAllSubscriptionPlans,
+  listTenantSubscriptionHistory,
+  saveSubscriptionPlans,
+  updateTenantSubscription,
+  type SubscriptionBillingCycle,
+  type SubscriptionPlanConfig,
+} from './subscriptionService.ts';
 import {
   getCreditPricingSettings,
   saveCreditPricingSettings,
@@ -48,8 +76,12 @@ import {
   probePaymentGatewayConnection,
   verifyUddoktaPayInvoice,
 } from './paymentGateways.ts';
-import { loadSuperAdminSnapshot, computeVerifiedRevenueSummary } from './superAdminData.ts';
-import { buildCreditTransactionsCsv } from '../src/utils/csvExport.ts';
+import {
+  buildAdminNotifications,
+  computeVerifiedRevenueSummary,
+  loadSuperAdminSnapshot,
+} from './superAdminData.ts';
+import { buildCreditTransactionsCsv, buildRevenuePaymentsCsv } from '../src/utils/csvExport.ts';
 import {
   clearAIProviderSettingsCache,
   getAIProviderSettings,
@@ -69,6 +101,8 @@ import { testGroqConnection } from './groqService.ts';
 import { testOpenAIConnection } from './openaiService.ts';
 import { getMetaConfigStatus } from './metaOAuth.ts';
 import { getMessengerWebhookReadiness } from './messengerWebhook.ts';
+import { revokeAllFacebookTokensForTenant } from './metaTokenVault.ts';
+import { revokeAllInstagramTokensForTenant } from './instagramVault.ts';
 import { listSupportRequests, updateSupportRequestStatus } from './saasAssistantService.ts';
 
 /**
@@ -172,6 +206,7 @@ export function registerSuperAdminRoutes(app: Express): void {
         ok: true,
         uid: auth.uid,
         email: auth.email,
+        role: auth.role,
         authMethod: auth.authMethod,
         adminSdkConfigured: isAdminFirestoreConfigured(),
         primaryAdminEmail: PRIMARY_SUPER_ADMIN_EMAIL,
@@ -238,8 +273,14 @@ export function registerSuperAdminRoutes(app: Express): void {
       const hasPagination = Number.isFinite(pageRaw) && pageRaw > 0 && Number.isFinite(limitRaw) && limitRaw > 0;
 
       let filtered = snapshot.clients.filter((c) => {
-        if (planFilter && planFilter !== 'all' && c.planId !== planFilter) return false;
-        if (statusFilter && statusFilter !== 'all' && c.status !== statusFilter) return false;
+        if (planFilter && planFilter !== 'all' && c.planId !== planFilter && c.subscriptionPlanId !== planFilter) return false;
+        if (statusFilter && statusFilter !== 'all') {
+          if (statusFilter === 'expired') {
+            if (c.subscriptionStatus !== 'expired') return false;
+          } else if (c.status !== statusFilter) {
+            return false;
+          }
+        }
         if (search) {
           const hit =
             c.businessName.toLowerCase().includes(search) ||
@@ -283,6 +324,7 @@ export function registerSuperAdminRoutes(app: Express): void {
           totalClients: snapshot.overview.totalClients,
           activeClients: snapshot.overview.activeClients,
           suspendedClients: snapshot.overview.suspendedClients,
+          deletedClients: snapshot.overview.deletedClients,
           newUsersToday: snapshot.overview.newUsersToday,
           newUsersThisMonth: snapshot.overview.newUsersThisMonth,
           freePlanUsers: snapshot.overview.freePlanUsers,
@@ -316,22 +358,37 @@ export function registerSuperAdminRoutes(app: Express): void {
         return;
       }
 
-      const [userDoc, credits, creditTransactions, payments, fbPages, statsDoc, orderDocs, aiUsageSummary] =
-        await Promise.all([
-          fsGetDoc(ctx, `users/${tid}`).catch(() => null),
-          getTenantCreditBalance(ctx, tid),
-          listTenantCreditTransactions(ctx, tid, 100),
-          listTenantPayments(ctx, tid, 100),
-          fsListCollection(ctx, `tenants/${tid}/facebookPages`, 50).catch(() => []),
-          fsGetDoc(ctx, `tenants/${tid}/stats/overview`).catch(() => null),
-          fsListCollection(ctx, `tenants/${tid}/orders`, 100).catch(() => []),
-          listAIUsageSummary(ctx, { tenantId: tid, maxRecords: 40 }).catch(() => null),
-        ]);
+      const [
+        userDoc,
+        credits,
+        creditTransactions,
+        payments,
+        fbPages,
+        statsDoc,
+        orderDocs,
+        aiUsageSummary,
+        subscriptions,
+        convDocs,
+        auditData,
+      ] = await Promise.all([
+        fsGetDoc(ctx, `users/${tid}`).catch(() => null),
+        getTenantCreditBalance(ctx, tid),
+        listTenantCreditTransactions(ctx, tid, 150),
+        listTenantPayments(ctx, tid, 150),
+        fsListCollection(ctx, `tenants/${tid}/facebookPages`, 50).catch(() => []),
+        fsGetDoc(ctx, `tenants/${tid}/stats/overview`).catch(() => null),
+        fsListCollection(ctx, `tenants/${tid}/orders`, 100).catch(() => []),
+        listAIUsageSummary(ctx, { tenantId: tid, maxRecords: 80 }).catch(() => null),
+        listTenantSubscriptionHistory(ctx, tid, 40).catch(() => []),
+        fsListCollection(ctx, `tenants/${tid}/conversations`, 50).catch(() => []),
+        listAuditLogs(ctx, { search: tid, maxItems: 60 }).catch(() => ({ logs: [] })),
+      ]);
 
       // Strip any secret references from page metadata defensively
       const safePages = fbPages.map((p) => ({
         pageId: String(p.pageId || p.__id || ''),
         pageName: String(p.pageName || ''),
+        pagePicture: String(p.pagePicture || ''),
         pageCategory: String(p.pageCategory || ''),
         connectionStatus: String(p.connectionStatus || ''),
         aiAgentEnabled: Boolean(p.aiAgentEnabled),
@@ -339,7 +396,49 @@ export function registerSuperAdminRoutes(app: Express): void {
         connectedAt: String(p.connectedAt || ''),
       }));
 
+      const safeOrders = [...orderDocs]
+        .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        .slice(0, 60)
+        .map((o) => ({
+          orderId: String(o.orderId || o.__id || ''),
+          orderNumber: String(o.orderNumber || o.__id || ''),
+          customerName: String(o.customerName || ''),
+          phone: String(o.phone || o.customerPhone || ''),
+          productSummary: String(o.productSummary || ''),
+          quantity: Number(o.quantity) || 1,
+          totalAmount: Number(o.totalAmount) || 0,
+          status: String(o.status || 'Pending'),
+          channel: String(o.channel || 'facebook'),
+          createdAt: String(o.createdAt || ''),
+        }));
+
+      const safeConversations = [...convDocs]
+        .sort((a, b) => String(b.lastMessageAt || '').localeCompare(String(a.lastMessageAt || '')))
+        .slice(0, 40)
+        .map((cv) => ({
+          conversationId: String(cv.conversationId || cv.__id || ''),
+          pageId: String(cv.pageId || ''),
+          channel: String(cv.channel || 'facebook'),
+          customerName: String(cv.customerName || 'Customer'),
+          lastMessageText: String(cv.lastMessageText || '').slice(0, 160),
+          lastMessageSender: String(cv.lastMessageSender || 'customer'),
+          aiEnabled: Boolean(cv.aiEnabled),
+          pauseReason: String(cv.pauseReason || ''),
+          lastMessageAt: String(cv.lastMessageAt || ''),
+        }));
+
+      const userLogs = auditData.logs.filter(
+        (l) => l.targetId === tid || String(l.metadata?.tenantId || '') === tid
+      );
+
       const lastLoginAt = String(userDoc?.lastLoginAt || tenantDoc.lastLoginAt || '');
+      const rawStatus = String(tenantDoc.status || userDoc?.status || 'active');
+      const clientStatus =
+        rawStatus === 'deleted' ? 'deleted' : rawStatus === 'suspended' ? 'suspended' : 'active';
+      const subPlanId = String(
+        tenantDoc.subscriptionPlanId || tenantDoc.planId || tenantDoc.subscriptionPlan || 'starter'
+      );
+      const subExpiresAt = String(tenantDoc.subscriptionExpiresAt || tenantDoc.subscriptionExpiry || '');
 
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -348,7 +447,7 @@ export function registerSuperAdminRoutes(app: Express): void {
         client: {
           tenantId: tid,
           ownerId: String(tenantDoc.ownerId || tid),
-          ownerName: String(tenantDoc.ownerName || userDoc?.name || 'Owner'),
+          ownerName: String(tenantDoc.ownerName || userDoc?.fullName || 'Owner'),
           businessName: String(tenantDoc.businessName || userDoc?.businessName || 'Store'),
           email: String(tenantDoc.email || userDoc?.email || ''),
           phone: String(tenantDoc.phone || userDoc?.phone || ''),
@@ -356,7 +455,17 @@ export function registerSuperAdminRoutes(app: Express): void {
             tenantDoc.planId === 'growth' || tenantDoc.planId === 'business'
               ? tenantDoc.planId
               : 'starter',
-          status: tenantDoc.status === 'suspended' ? 'suspended' : 'active',
+          subscriptionPlanId: subPlanId,
+          subscriptionPlanName: String(tenantDoc.subscriptionPlanName || subPlanId),
+          subscriptionStatus: String(tenantDoc.subscriptionStatus || 'active'),
+          subscriptionBillingCycle: tenantDoc.subscriptionBillingCycle === 'yearly' ? 'yearly' : 'monthly',
+          subscriptionStartedAt: String(tenantDoc.subscriptionStartedAt || tenantDoc.createdAt || ''),
+          subscriptionExpiresAt: subExpiresAt,
+          maxFacebookPages: Math.max(1, Number(tenantDoc.maxFacebookPages) || 2),
+          aiMonthlyLimit: Math.max(0, Number(tenantDoc.aiMonthlyLimit) || 0),
+          status: clientStatus,
+          deletedAt: String(tenantDoc.deletedAt || ''),
+          adminNote: String(tenantDoc.adminNote || ''),
           balanceBdt: Number(tenantDoc.balanceBdt) || 0,
           unlimitedAI: credits.unlimitedAI,
           unlimitedAIUntil: credits.unlimitedAIUntil,
@@ -371,7 +480,11 @@ export function registerSuperAdminRoutes(app: Express): void {
         },
         creditTransactions,
         payments,
+        subscriptions,
         pages: safePages,
+        orders: safeOrders,
+        conversations: safeConversations,
+        auditLogs: userLogs,
         orderStats: {
           totalOrders: Number(statsDoc?.totalOrders ?? orderDocs.length) || 0,
           delivered: orderDocs.filter((o) => String(o.status || '').toLowerCase() === 'delivered').length,
@@ -392,9 +505,97 @@ export function registerSuperAdminRoutes(app: Express): void {
   app.get('/api/super-admin/clients/:tenantId', handleGetClientDetail);
   app.get('/api/admin/users/:userId', handleGetClientDetail);
 
-  // Change Client Subscription Plan (Super Admin + canonical /api/admin/users/:userId/plan)
+  // Edit User Profile Info (Admin / Super Admin)
+  app.patch('/api/super-admin/clients/:tenantId', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const tid = sanitizeDocId(safeStr(req.params.tenantId, 128));
+    const reason = safeStr(req.body?.reason, 240) || 'Admin updated user profile information';
+    if (!tid) {
+      res.status(400).json({ error: 'অবৈধ Tenant ID।' });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const existing = await fsGetDoc(ctx, `tenants/${tid}`);
+      if (!existing) {
+        res.status(404).json({ error: 'ক্লায়েন্ট পাওয়া যায়নি।' });
+        return;
+      }
+
+      const ownerName = safeStr(req.body?.ownerName, 120);
+      const businessName = safeStr(req.body?.businessName, 160);
+      const phone = safeStr(req.body?.phone, 32);
+      const adminNote = safeStr(req.body?.adminNote, 400);
+      const nowIso = new Date().toISOString();
+
+      const tenantPatch: Record<string, unknown> = { updatedAt: fsTimestamp(nowIso) };
+      const tenantMask = ['updatedAt'];
+      const userPatch: Record<string, unknown> = { updatedAt: fsTimestamp(nowIso) };
+      const userMask = ['updatedAt'];
+
+      if (ownerName) {
+        tenantPatch.ownerName = ownerName;
+        tenantMask.push('ownerName');
+        userPatch.fullName = ownerName;
+        userMask.push('fullName');
+      }
+      if (businessName) {
+        tenantPatch.businessName = businessName;
+        tenantMask.push('businessName');
+        userPatch.businessName = businessName;
+        userMask.push('businessName');
+      }
+      if (typeof req.body?.phone === 'string') {
+        tenantPatch.phone = phone;
+        tenantMask.push('phone');
+        userPatch.phone = phone;
+        userMask.push('phone');
+      }
+      if (typeof req.body?.adminNote === 'string') {
+        tenantPatch.adminNote = adminNote;
+        tenantMask.push('adminNote');
+      }
+
+      await fsPatchDoc(ctx, `tenants/${tid}`, tenantPatch, tenantMask);
+      if (userMask.length > 1) {
+        await fsPatchDoc(ctx, `users/${tid}`, userPatch, userMask).catch(() => {});
+      }
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'client_edited',
+          targetType: 'client',
+          targetId: tid,
+          previousValue: {
+            ownerName: String(existing.ownerName || ''),
+            businessName: String(existing.businessName || ''),
+            phone: String(existing.phone || ''),
+          },
+          newValue: {
+            ownerName: ownerName || String(existing.ownerName || ''),
+            businessName: businessName || String(existing.businessName || ''),
+            phone: typeof req.body?.phone === 'string' ? phone : String(existing.phone || ''),
+          },
+          reason,
+        },
+        ctx
+      );
+
+      res.json({ ok: true, tenantId: tid });
+    } catch {
+      res.status(500).json({ error: 'ইউজার তথ্য আপডেট করা যায়নি।' });
+    }
+  });
+
+  // Change Client Subscription Plan (Super Admin / Admin)
   const handleUpdateClientPlan = async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -423,35 +624,20 @@ export function registerSuperAdminRoutes(app: Express): void {
 
     try {
       const { ctx } = await resolveDataContext(auth.rawToken);
-      const existing = await fsGetDoc(ctx, `tenants/${tid}`);
-      if (!existing) {
-        res.status(404).json({ error: 'ক্লায়েন্ট পাওয়া যায়নি।' });
+      const subRes = await updateTenantSubscription(ctx, {
+        tenantId: tid,
+        planId: nextPlan,
+        billingCycle: req.body?.billingCycle === 'yearly' ? 'yearly' : 'monthly',
+        action: 'assign',
+        allocateCredits,
+        adminId: auth.uid,
+        adminEmail: auth.email,
+        reason,
+      });
+
+      if (!subRes.ok) {
+        res.status(404).json({ error: subRes.error || 'ক্লায়েন্ট পাওয়া যায়নি।' });
         return;
-      }
-      const prevPlan =
-        existing.planId === 'growth' || existing.planId === 'business' ? existing.planId : 'starter';
-      const nowIso = new Date().toISOString();
-
-      await fsPatchDoc(
-        ctx,
-        `tenants/${tid}`,
-        { planId: nextPlan, updatedAt: fsTimestamp(nowIso) },
-        ['planId', 'updatedAt']
-      );
-
-      let allocationResult = null;
-      if (allocateCredits > 0) {
-        const adminCtx = await getAdminContext().catch(() => null);
-        if (adminCtx) {
-          allocationResult = await applyAdminCreditAction(adminCtx, {
-            tenantId: tid,
-            mode: 'subscription_allocation',
-            amount: allocateCredits,
-            reason: `Plan ${nextPlan}: ${reason}`,
-            adminId: auth.uid,
-            idempotencyKey: `plan_${auth.uid}_${tid}_${nextPlan}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-          });
-        }
       }
 
       await recordAdminAuditLog(
@@ -459,17 +645,16 @@ export function registerSuperAdminRoutes(app: Express): void {
           adminId: auth.uid,
           adminEmail: auth.email,
           action: 'client_plan_changed',
-          targetType: 'client',
+          targetType: 'subscription',
           targetId: tid,
-          previousValue: { planId: prevPlan },
-          newValue: { planId: nextPlan, allocateCredits },
+          previousValue: { planId: subRes.previousPlanId },
+          newValue: { planId: nextPlan, allocateCredits, subscriptionId: subRes.record?.subscriptionId },
           reason,
-          metadata: { businessName: String(existing.businessName || '') },
         },
         ctx
       );
 
-      res.json({ ok: true, tenantId: tid, planId: nextPlan, allocationResult });
+      res.json({ ok: true, tenantId: tid, planId: nextPlan, subscription: subRes.record, allocationResult: subRes.creditResult });
     } catch {
       res.status(500).json({ error: 'প্ল্যান আপডেট করা যায়নি।' });
     }
@@ -477,9 +662,84 @@ export function registerSuperAdminRoutes(app: Express): void {
   app.post('/api/super-admin/clients/:tenantId/plan', handleUpdateClientPlan);
   app.post('/api/admin/users/:userId/plan', handleUpdateClientPlan);
 
+  // Full Subscription Action Endpoint (Assign, Upgrade, Downgrade, Extend, Cancel, Activate)
+  app.post('/api/super-admin/clients/:tenantId/subscription', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const tid = sanitizeDocId(safeStr(req.params.tenantId, 128));
+    const rawAction = safeStr(req.body?.action, 24).toLowerCase();
+    const action =
+      rawAction === 'upgrade' ||
+      rawAction === 'downgrade' ||
+      rawAction === 'extend' ||
+      rawAction === 'cancel' ||
+      rawAction === 'activate'
+        ? rawAction
+        : 'assign';
+    const planId = safeStr(req.body?.planId, 40).toLowerCase() || 'starter';
+    const billingCycle: SubscriptionBillingCycle = req.body?.billingCycle === 'yearly' ? 'yearly' : 'monthly';
+    const durationDays = Number(req.body?.durationDays) || undefined;
+    const allocateCredits = Math.max(0, Math.min(500_000, Math.trunc(Number(req.body?.allocateCredits) || 0)));
+    const customExpiresAt = safeStr(req.body?.customExpiresAt, 64) || undefined;
+    const reason = safeStr(req.body?.reason, 240);
+
+    if (!tid || !reason || reason.length < 3) {
+      res.status(400).json({ error: 'Tenant ID এবং পরিবর্তনের সুস্পষ্ট কারণ (কমপক্ষে ৩ অক্ষর) প্রয়োজন।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const outcome = await updateTenantSubscription(ctx, {
+        tenantId: tid,
+        planId,
+        billingCycle,
+        action,
+        durationDays,
+        allocateCredits,
+        customExpiresAt,
+        adminId: auth.uid,
+        adminEmail: auth.email,
+        reason,
+      });
+
+      if (!outcome.ok) {
+        res.status(404).json({ error: outcome.error || 'ক্লায়েন্ট পাওয়া যায়নি।' });
+        return;
+      }
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'client_subscription_updated',
+          targetType: 'subscription',
+          targetId: tid,
+          previousValue: { planId: outcome.previousPlanId, status: outcome.previousStatus },
+          newValue: {
+            action,
+            planId: outcome.record?.planId,
+            status: outcome.record?.status,
+            expiresAt: outcome.record?.expiresAt,
+            allocateCredits,
+          },
+          reason,
+        },
+        ctx
+      );
+
+      res.json({ ok: true, subscription: outcome.record, creditResult: outcome.creditResult });
+    } catch {
+      res.status(500).json({ error: 'সাবস্ক্রিপশন আপডেট করা যায়নি।' });
+    }
+  });
+
   // Activate / Suspend / Reactivate Client
   app.post('/api/super-admin/clients/:tenantId/status', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -503,7 +763,11 @@ export function registerSuperAdminRoutes(app: Express): void {
         res.status(404).json({ error: 'ক্লায়েন্ট পাওয়া যায়নি।' });
         return;
       }
-      const prevStatus = existing.status === 'suspended' ? 'suspended' : 'active';
+      if (String(existing.email || '').toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase()) {
+        res.status(403).json({ error: 'প্রাইমারি Super Admin অ্যাকাউন্ট স্থগিত করা যাবে না।' });
+        return;
+      }
+      const prevStatus = String(existing.status || 'active');
       const nowIso = new Date().toISOString();
 
       await fsPatchDoc(
@@ -512,17 +776,12 @@ export function registerSuperAdminRoutes(app: Express): void {
         { status: nextStatus, updatedAt: fsTimestamp(nowIso) },
         ['status', 'updatedAt']
       );
-
-      // Mirror status to users/{tid} when using Admin SDK (owner-only rule blocks admin update via caller token)
-      const adminCtx = await getAdminContext().catch(() => null);
-      if (adminCtx) {
-        await fsPatchDoc(
-          adminCtx,
-          `users/${tid}`,
-          { status: nextStatus, updatedAt: fsTimestamp(nowIso) },
-          ['status', 'updatedAt']
-        ).catch(() => {});
-      }
+      await fsPatchDoc(
+        ctx,
+        `users/${tid}`,
+        { status: nextStatus, updatedAt: fsTimestamp(nowIso) },
+        ['status', 'updatedAt']
+      ).catch(() => {});
 
       const action =
         nextStatus === 'suspended'
@@ -552,6 +811,295 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
   });
 
+  // Soft Delete Client (disable access, preserve billing & audit logs, allow recovery)
+  app.post('/api/super-admin/clients/:tenantId/soft-delete', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const tid = sanitizeDocId(safeStr(req.params.tenantId, 128));
+    const reason = safeStr(req.body?.reason, 240);
+    if (!tid || reason.length < 3) {
+      res.status(400).json({ error: 'Tenant ID ও Soft Delete-এর কারণ লেখা বাধ্যতামূলক।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const existing = await fsGetDoc(ctx, `tenants/${tid}`);
+      if (!existing) {
+        res.status(404).json({ error: 'ক্লায়েন্ট পাওয়া যায়নি।' });
+        return;
+      }
+      const targetEmail = String(existing.email || '').toLowerCase();
+      if (targetEmail === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase() || tid === auth.uid) {
+        res.status(403).json({ error: 'প্রাইমারি Super Admin বা নিজের অ্যাকাউন্ট মুছে ফেলা যাবে না।' });
+        return;
+      }
+      const adminRecord = await fsGetDoc(ctx, `admins/${tid}`).catch(() => null);
+      if (adminRecord && normalizeAdminRole(adminRecord.role, 'super_admin') === 'super_admin') {
+        res.status(403).json({ error: 'Super Admin অ্যাকাউন্ট Soft Delete করা যাবে না।' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      await fsPatchDoc(
+        ctx,
+        `tenants/${tid}`,
+        {
+          status: 'deleted',
+          deletedAt: nowIso,
+          deletedBy: auth.email,
+          deleteReason: reason,
+          updatedAt: fsTimestamp(nowIso),
+        },
+        ['status', 'deletedAt', 'deletedBy', 'deleteReason', 'updatedAt']
+      );
+      await fsPatchDoc(
+        ctx,
+        `users/${tid}`,
+        { status: 'deleted', deletedAt: nowIso, updatedAt: fsTimestamp(nowIso) },
+        ['status', 'deletedAt', 'updatedAt']
+      ).catch(() => {});
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'client_soft_deleted',
+          targetType: 'client',
+          targetId: tid,
+          previousValue: { status: String(existing.status || 'active') },
+          newValue: { status: 'deleted', deletedAt: nowIso },
+          reason,
+          metadata: { businessName: String(existing.businessName || ''), email: targetEmail },
+        },
+        ctx
+      );
+
+      res.json({ ok: true, tenantId: tid, status: 'deleted', deletedAt: nowIso });
+    } catch {
+      res.status(500).json({ error: 'অ্যাকাউন্ট Soft Delete করা যায়নি।' });
+    }
+  });
+
+  // Recover Soft-Deleted Client
+  app.post('/api/super-admin/clients/:tenantId/recover', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const tid = sanitizeDocId(safeStr(req.params.tenantId, 128));
+    const reason = safeStr(req.body?.reason, 240) || 'Recovered soft-deleted user account';
+    if (!tid) {
+      res.status(400).json({ error: 'অবৈধ Tenant ID।' });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const existing = await fsGetDoc(ctx, `tenants/${tid}`);
+      if (!existing) {
+        res.status(404).json({ error: 'ক্লায়েন্ট পাওয়া যায়নি।' });
+        return;
+      }
+      if (existing.permanentlyDeleted === true) {
+        res.status(409).json({ error: 'স্থায়ীভাবে মুছে ফেলা অ্যাকাউন্ট পুনরুদ্ধার করা সম্ভব নয়।' });
+        return;
+      }
+      const nowIso = new Date().toISOString();
+      await fsPatchDoc(
+        ctx,
+        `tenants/${tid}`,
+        { status: 'active', deletedAt: '', deletedBy: '', deleteReason: '', updatedAt: fsTimestamp(nowIso) },
+        ['status', 'deletedAt', 'deletedBy', 'deleteReason', 'updatedAt']
+      );
+      await fsPatchDoc(
+        ctx,
+        `users/${tid}`,
+        { status: 'active', deletedAt: '', updatedAt: fsTimestamp(nowIso) },
+        ['status', 'deletedAt', 'updatedAt']
+      ).catch(() => {});
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'client_recovered',
+          targetType: 'client',
+          targetId: tid,
+          previousValue: { status: String(existing.status || 'deleted') },
+          newValue: { status: 'active' },
+          reason,
+        },
+        ctx
+      );
+
+      res.json({ ok: true, tenantId: tid, status: 'active' });
+    } catch {
+      res.status(500).json({ error: 'অ্যাকাউন্ট পুনরুদ্ধার করা যায়নি।' });
+    }
+  });
+
+  // Permanent User Deletion (STRICTLY Super Admin Only!)
+  app.delete('/api/super-admin/clients/:tenantId', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const tid = sanitizeDocId(safeStr(req.params.tenantId, 128));
+    const reason = safeStr(req.body?.reason || req.query['reason'], 240);
+    const confirmText = safeStr(req.body?.confirmText, 40);
+
+    if (!tid || !reason || reason.length < 4) {
+      res.status(400).json({ error: 'স্থায়ীভাবে মুছতে Tenant ID ও সুস্পষ্ট কারণ (কমপক্ষে ৪ অক্ষর) প্রয়োজন।' });
+      return;
+    }
+    if (confirmText && confirmText !== 'DELETE') {
+      res.status(400).json({ error: 'নিশ্চিত করতে "DELETE" টাইপ করুন।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const existing = await fsGetDoc(ctx, `tenants/${tid}`);
+      if (!existing) {
+        res.status(404).json({ error: 'ক্লায়েন্ট পাওয়া যায়নি।' });
+        return;
+      }
+
+      const targetEmail = String(existing.email || '').toLowerCase();
+      if (targetEmail === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase() || tid === auth.uid) {
+        res.status(403).json({ error: 'প্রাইমারি Super Admin বা নিজের অ্যাকাউন্ট স্থায়ীভাবে মুছে ফেলা নিষিদ্ধ।' });
+        return;
+      }
+      const adminDoc = await fsGetDoc(ctx, `admins/${tid}`).catch(() => null);
+      if (adminDoc && normalizeAdminRole(adminDoc.role, 'super_admin') === 'super_admin') {
+        res.status(403).json({ error: 'সক্রিয় Super Admin অ্যাকাউন্ট স্থায়ীভাবে মুছে ফেলা যাবে না।' });
+        return;
+      }
+
+      // 1. Revoke all connected Facebook & Instagram credentials immediately
+      const [revokedFbCount, revokedIgCount] = await Promise.all([
+        revokeAllFacebookTokensForTenant(tid, ctx).catch(() => 0),
+        revokeAllInstagramTokensForTenant(tid, ctx).catch(() => 0),
+      ]);
+
+      // 2. Delete Firebase Auth account if Service Account is configured
+      const authDeleteRes = await deleteFirebaseAuthUser(tid);
+
+      // 3. Clean personal subcollections (preserving billing & audit logs for financial compliance)
+      const personalCols = ['products', 'faqs', 'leads', 'followUps', 'channels', 'commentAutomations'];
+      await Promise.all(
+        personalCols.map(async (col) => {
+          const docs = await fsListCollection(ctx, `tenants/${tid}/${col}`, 100).catch(() => []);
+          await Promise.all(
+            docs.map((d) =>
+              fsDeleteDoc(ctx, `tenants/${tid}/${col}/${sanitizeDocId(String(d.__id || ''))}`).catch(() => {})
+            )
+          );
+        })
+      );
+
+      // 4. Anonymize PII & permanently disable access on tenants/{tid} & users/{tid}
+      const nowIso = new Date().toISOString();
+      await fsPatchDoc(
+        ctx,
+        `tenants/${tid}`,
+        {
+          ownerName: 'Deleted User',
+          businessName: `Deleted Account (${tid.slice(0, 6)})`,
+          email: '',
+          phone: '',
+          status: 'deleted',
+          permanentlyDeleted: true,
+          deletedAt: nowIso,
+          deletedBy: auth.email,
+          deleteReason: reason,
+          updatedAt: fsTimestamp(nowIso),
+        },
+        [
+          'ownerName',
+          'businessName',
+          'email',
+          'phone',
+          'status',
+          'permanentlyDeleted',
+          'deletedAt',
+          'deletedBy',
+          'deleteReason',
+          'updatedAt',
+        ]
+      );
+      await fsPatchDoc(
+        ctx,
+        `users/${tid}`,
+        {
+          fullName: 'Deleted User',
+          businessName: `Deleted Account (${tid.slice(0, 6)})`,
+          email: '',
+          phone: '',
+          status: 'deleted',
+          permanentlyDeleted: true,
+          deletedAt: nowIso,
+          updatedAt: fsTimestamp(nowIso),
+        },
+        [
+          'fullName',
+          'businessName',
+          'email',
+          'phone',
+          'status',
+          'permanentlyDeleted',
+          'deletedAt',
+          'updatedAt',
+        ]
+      ).catch(() => {});
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'client_permanently_deleted',
+          targetType: 'client',
+          targetId: tid,
+          previousValue: {
+            email: targetEmail,
+            businessName: String(existing.businessName || ''),
+            status: String(existing.status || 'active'),
+          },
+          newValue: {
+            status: 'deleted',
+            permanentlyDeleted: true,
+            revokedFbCount,
+            revokedIgCount,
+            authAccountDeleted: authDeleteRes.deleted,
+          },
+          reason,
+          metadata: {
+            authDeleteReason: authDeleteRes.reason || '',
+          },
+        },
+        ctx
+      );
+
+      res.json({
+        ok: true,
+        tenantId: tid,
+        revokedFbCount,
+        revokedIgCount,
+        authAccountDeleted: authDeleteRes.deleted,
+        authDeleteNote: authDeleteRes.deleted
+          ? 'Firebase Auth অ্যাকাউন্টও মুছে ফেলা হয়েছে।'
+          : `ড্যাশবোর্ড অ্যাক্সেস ও টোকেন স্থায়ীভাবে বাতিল হয়েছে (${authDeleteRes.reason || 'Admin SDK unconfigured'})।`,
+      });
+    } catch {
+      res.status(500).json({ error: 'স্থায়ীভাবে অ্যাকাউন্ট মুছে ফেলা যায়নি।' });
+    }
+  });
+
   // Global Facebook Pages Monitoring (ZERO tokens exposed)
   app.get('/api/super-admin/pages', async (req: Request, res: Response) => {
     const auth = await verifySuperAdminRequest(req);
@@ -571,7 +1119,7 @@ export function registerSuperAdminRoutes(app: Express): void {
 
   // Emergency AI Kill-Switch per Page
   app.post('/api/super-admin/pages/:pageId/ai-toggle', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -585,7 +1133,8 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
 
     try {
-      const { entry, storage } = await setPageAIDisabledByAdmin(pageId, disableAI, reason, auth.email);
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const { entry, storage } = await setPageAIDisabledByAdmin(pageId, disableAI, reason, auth.email, ctx);
       await recordAdminAuditLog({
         adminId: auth.uid,
         adminEmail: auth.email,
@@ -596,7 +1145,7 @@ export function registerSuperAdminRoutes(app: Express): void {
         newValue: { aiDisabledByAdmin: disableAI },
         reason,
         metadata: { storage },
-      });
+      }, ctx);
       res.json({ ok: true, override: entry, storage });
     } catch {
       res.status(500).json({ error: 'পেজ AI স্ট্যাটাস পরিবর্তন করা যায়নি।' });
@@ -685,14 +1234,14 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
   });
 
-  // Manual Atomic Credit Adjustment & Unlimited AI Assignment
+  // Manual Atomic Credit Adjustment & Unlimited AI Assignment (Works with Admin SDK OR Caller Token + Rules)
   const handleAdjustCredits = async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
     }
-    if (!checkAdminRate(`sa_cred:${auth.uid}`, 30)) {
+    if (!checkAdminRate(`sa_cred:${auth.uid}`, 40)) {
       res.status(429).json({ error: 'অনেকগুলো ক্রেডিট পরিবর্তনের অনুরোধ পাঠানো হয়েছে। একটু অপেক্ষা করুন।' });
       return;
     }
@@ -706,21 +1255,18 @@ export function registerSuperAdminRoutes(app: Express): void {
       res.status(400).json({ error: 'সঠিক Tenant/User ID নির্বাচন করুন।' });
       return;
     }
-    if (!reason || reason.length < 4) {
-      res.status(400).json({ error: 'পরিবর্তনের সুস্পষ্ট কারণ (কমপক্ষে ৪ অক্ষর) লেখা বাধ্যতামূলক।' });
+    if (!reason || reason.length < 3) {
+      res.status(400).json({ error: 'পরিবর্তনের সুস্পষ্ট কারণ (কমপক্ষে ৩ অক্ষর) লেখা বাধ্যতামূলক।' });
       return;
     }
 
-    const adminCtx = await getAdminContext().catch(() => null);
+    const { ctx } = await resolveDataContext(auth.rawToken);
 
-    // Handle Unlimited AI Usage toggle (works with Admin SDK, or falls back to caller token against hardened rules)
     if (rawMode === 'unlimited_ai') {
       const enabled = Boolean(req.body?.unlimitedAI);
       const untilRaw = safeStr(req.body?.unlimitedAIUntil, 64);
-      const { ctx } = await resolveDataContext(auth.rawToken);
-      const targetCtx = adminCtx || ctx;
       try {
-        const result = await setTenantUnlimitedAI(targetCtx, {
+        const result = await setTenantUnlimitedAI(ctx, {
           tenantId,
           unlimitedAI: enabled,
           unlimitedAIUntil: untilRaw,
@@ -743,20 +1289,12 @@ export function registerSuperAdminRoutes(app: Express): void {
             reason,
             metadata: adminNote ? { adminNote } : {},
           },
-          targetCtx
+          ctx
         );
         res.json({ ok: true, result });
       } catch {
         res.status(500).json({ error: 'Unlimited AI স্ট্যাটাস আপডেট করা যায়নি।' });
       }
-      return;
-    }
-
-    if (!adminCtx) {
-      res.status(503).json({
-        error:
-          'অ্যাটমিক ক্রেডিট ব্যালেন্স পরিবর্তনের জন্য সার্ভারে Firebase Admin SDK ক্রেডেনশিয়াল (FIREBASE_ADMIN_CLIENT_EMAIL ও FIREBASE_ADMIN_PRIVATE_KEY) কনফিগার করা প্রয়োজন।',
-      });
       return;
     }
 
@@ -790,7 +1328,7 @@ export function registerSuperAdminRoutes(app: Express): void {
         : `admin_${auth.uid}_${tenantId}_${mode}_${rawAmount}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
     try {
-      const result = await applyAdminCreditAction(adminCtx, {
+      const result = await applyAdminCreditAction(ctx, {
         tenantId,
         mode,
         amount: rawAmount,
@@ -845,7 +1383,7 @@ export function registerSuperAdminRoutes(app: Express): void {
               ...(adminNote ? { adminNote } : {}),
             },
           },
-          adminCtx
+          ctx
         );
       }
 
@@ -981,7 +1519,10 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
     try {
       const { ctx, usingAdminSdk } = await resolveDataContext(auth.rawToken);
-      const snapshot = await loadSuperAdminSnapshot(ctx);
+      const [snapshot, billingConfig] = await Promise.all([
+        loadSuperAdminSnapshot(ctx),
+        getManualBillingConfig(ctx),
+      ]);
       const revenue = computeVerifiedRevenueSummary(snapshot.payments);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -989,26 +1530,214 @@ export function registerSuperAdminRoutes(app: Express): void {
         usingAdminSdk,
         payments: snapshot.payments,
         revenue,
+        billingConfig,
       });
     } catch {
       res.status(500).json({ error: 'পেমেন্ট ও রেভিনিউ তথ্য লোড করা যায়নি।' });
     }
   });
 
-  // Server-to-Server Re-Verify Payment (NEVER trusts admin click alone — verifies with UddoktaPay/bKash!)
-  app.post('/api/super-admin/payments/:paymentId/verify', async (req: Request, res: Response) => {
+  // Revenue Report CSV Export with Date Range & Filter Support
+  app.get('/api/super-admin/payments/export-csv', async (req: Request, res: Response) => {
     const auth = await verifySuperAdminRequest(req);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
     }
-    const adminCtx = await getAdminContext().catch(() => null);
-    if (!adminCtx) {
-      res.status(503).json({
-        error: 'পেমেন্ট যাচাই ও ক্রেডিট প্রদানের জন্য Firebase Admin SDK কনফিগারেশন প্রয়োজন।',
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const snapshot = await loadSuperAdminSnapshot(ctx);
+      const statusFilter = safeStr(req.query['status'], 24);
+      const gwFilter = safeStr(req.query['gateway'], 32);
+      const searchFilter = safeStr(req.query['search'], 120).toLowerCase();
+      const fromFilter = safeStr(req.query['from'], 20);
+      const toFilter = safeStr(req.query['to'], 20);
+
+      const fromMs = fromFilter ? Date.parse(`${fromFilter}T00:00:00.000Z`) : NaN;
+      const toMs = toFilter ? Date.parse(`${toFilter}T23:59:59.999Z`) : NaN;
+
+      const filtered = snapshot.payments.filter((p) => {
+        if (statusFilter && statusFilter !== 'all' && p.paymentStatus !== statusFilter) return false;
+        if (gwFilter && gwFilter !== 'all' && p.gateway !== gwFilter) return false;
+        if (searchFilter) {
+          const hit =
+            p.paymentId.toLowerCase().includes(searchFilter) ||
+            p.tenantId.toLowerCase().includes(searchFilter) ||
+            p.businessName.toLowerCase().includes(searchFilter) ||
+            p.gatewayTransactionId.toLowerCase().includes(searchFilter) ||
+            p.senderNumber.toLowerCase().includes(searchFilter);
+          if (!hit) return false;
+        }
+        const ts = Date.parse(p.verifiedAt || p.createdAt);
+        if (Number.isFinite(fromMs) && Number.isFinite(ts) && ts < fromMs) return false;
+        if (Number.isFinite(toMs) && Number.isFinite(ts) && ts > toMs) return false;
+        return true;
       });
+
+      const csv = buildRevenuePaymentsCsv(filtered);
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'revenue_report_exported',
+          targetType: 'billing',
+          targetId: 'revenue_csv',
+          reason: `Exported ${filtered.length} payment/revenue records`,
+          metadata: { statusFilter, gwFilter, rowCount: filtered.length },
+        },
+        ctx
+      );
+
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="salespilot-revenue-report-${dateStamp}.csv"`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(csv);
+    } catch {
+      res.status(500).json({ error: 'রেভিনিউ CSV তৈরি করা যায়নি।' });
+    }
+  });
+
+  // Approve Pending Manual Payment (Idempotent, Atomic Credits + Subscription Activation)
+  app.post('/api/super-admin/payments/:paymentId/approve', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
       return;
     }
+    const paymentId = sanitizeDocId(safeStr(req.params.paymentId, 128));
+    const tenantId = sanitizeDocId(safeStr(req.body?.tenantId, 128));
+    const note = safeStr(req.body?.note, 240);
+    if (!paymentId || !tenantId) {
+      res.status(400).json({ error: 'Tenant ID ও Payment ID প্রয়োজন।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const outcome = await approveManualPaymentAndCredit(ctx, {
+        tenantId,
+        paymentId,
+        adminId: auth.uid,
+        adminEmail: auth.email,
+        note,
+      });
+
+      if (!outcome.ok) {
+        const status = outcome.code === 'payment_not_found' ? 404 : 400;
+        res.status(status).json({ error: outcome.message || 'পেমেন্ট অনুমোদন ব্যর্থ হয়েছে।' });
+        return;
+      }
+
+      let subscriptionOutcome = null;
+      if (
+        outcome.code === 'ok' &&
+        outcome.paymentTargetType === 'subscription' &&
+        outcome.subscriptionPlanId
+      ) {
+        subscriptionOutcome = await updateTenantSubscription(ctx, {
+          tenantId,
+          planId: outcome.subscriptionPlanId,
+          billingCycle: outcome.billingCycle || 'monthly',
+          action: 'activate',
+          allocateCredits: 0, // credits already included/credited cleanly by approveManualPaymentAndCredit
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          reason: `Payment ${paymentId} approved`,
+          paymentId,
+        });
+      }
+
+      if (outcome.code !== 'duplicate') {
+        await recordAdminAuditLog(
+          {
+            adminId: auth.uid,
+            adminEmail: auth.email,
+            action: 'payment_approved',
+            targetType: 'payment',
+            targetId: paymentId,
+            previousValue: { paymentStatus: 'pending' },
+            newValue: {
+              paymentStatus: 'completed',
+              creditsAdded: outcome.creditsAdded || 0,
+              amountBdt: outcome.amountBdt || 0,
+              subscriptionPlanId: outcome.subscriptionPlanId || '',
+            },
+            reason: note || `Approved payment ${paymentId}`,
+            metadata: { tenantId, transactionId: outcome.transactionId },
+          },
+          ctx
+        );
+      }
+
+      res.json({ ok: true, outcome, subscription: subscriptionOutcome?.record || null });
+    } catch {
+      res.status(500).json({ error: 'পেমেন্ট অনুমোদন সম্পন্ন করা যায়নি।' });
+    }
+  });
+
+  // Reject Pending Payment with Explanation (Zero Credits Granted)
+  app.post('/api/super-admin/payments/:paymentId/reject', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const paymentId = sanitizeDocId(safeStr(req.params.paymentId, 128));
+    const tenantId = sanitizeDocId(safeStr(req.body?.tenantId, 128));
+    const reason = safeStr(req.body?.reason, 240);
+    if (!paymentId || !tenantId || reason.length < 3) {
+      res.status(400).json({ error: 'Tenant ID, Payment ID এবং প্রত্যাখ্যানের কারণ (কমপক্ষে ৩ অক্ষর) প্রয়োজন।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const outcome = await rejectManualPayment(ctx, {
+        tenantId,
+        paymentId,
+        adminEmail: auth.email,
+        reason,
+      });
+
+      if (!outcome.ok) {
+        res.status(400).json({ error: outcome.error || 'পেমেন্ট প্রত্যাখ্যান করা যায়নি।' });
+        return;
+      }
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'payment_rejected',
+          targetType: 'payment',
+          targetId: paymentId,
+          previousValue: { paymentStatus: outcome.previousStatus || 'pending' },
+          newValue: { paymentStatus: 'rejected' },
+          reason,
+          metadata: { tenantId },
+        },
+        ctx
+      );
+
+      res.json({ ok: true, paymentId, status: 'rejected' });
+    } catch {
+      res.status(500).json({ error: 'পেমেন্ট প্রত্যাখ্যান ব্যর্থ হয়েছে।' });
+    }
+  });
+
+  // Server-to-Server Re-Verify Payment (UddoktaPay/bKash API)
+  app.post('/api/super-admin/payments/:paymentId/verify', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const { ctx } = await resolveDataContext(auth.rawToken);
 
     const paymentId = sanitizeDocId(safeStr(req.params.paymentId, 128));
     const tenantId = sanitizeDocId(safeStr(req.body?.tenantId, 128));
@@ -1018,7 +1747,7 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
 
     try {
-      const payDoc = await fsGetDoc(adminCtx, `tenants/${tenantId}/payments/${paymentId}`);
+      const payDoc = await fsGetDoc(ctx, `tenants/${tenantId}/payments/${paymentId}`);
       if (!payDoc) {
         res.status(404).json({ error: 'পেমেন্ট রেকর্ড পাওয়া যায়নি।' });
         return;
@@ -1035,7 +1764,7 @@ export function registerSuperAdminRoutes(app: Express): void {
           : await executeAndVerifyBkashPayment(String(payDoc.gatewayPaymentId || ''));
 
       if (verified.ok && verified.status === 'completed') {
-        const creditRes = await completePaymentAndAddCredits(adminCtx, {
+        const creditRes = await completePaymentAndAddCredits(ctx, {
           tenantId,
           paymentId,
           gateway,
@@ -1058,13 +1787,13 @@ export function registerSuperAdminRoutes(app: Express): void {
             reason: `Gateway server-to-server re-verification (${gateway})`,
             metadata: { tenantId, creditResultCode: creditRes.code },
           },
-          adminCtx
+          ctx
         );
         res.json({ ok: creditRes.ok, status: creditRes.ok ? 'completed' : creditRes.code, verified });
         return;
       }
 
-      await updatePaymentMetadata(adminCtx, tenantId, paymentId, {
+      await updatePaymentMetadata(ctx, tenantId, paymentId, {
         paymentStatus: verified.status === 'completed' ? 'pending' : verified.status,
         statusReason: verified.errorMessage || 'gateway_not_completed',
         gatewayResponseSummary: verified.summary,
@@ -1082,7 +1811,7 @@ export function registerSuperAdminRoutes(app: Express): void {
           reason: `Re-verified with ${gateway}: ${verified.errorMessage || verified.status}`,
           metadata: { tenantId },
         },
-        adminCtx
+        ctx
       );
 
       res.json({ ok: false, status: verified.status, message: verified.errorMessage || 'গেটওয়েতে পেমেন্ট এখনো সম্পন্ন হয়নি।' });
@@ -1091,9 +1820,9 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
   });
 
-  // Immutable Financial Correction Note (never overwrites paymentStatus to completed)
+  // Immutable Financial Correction Note (Available to Support Admin + Admin + Super Admin)
   app.post('/api/super-admin/payments/:paymentId/note', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, ALL_ADMIN_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -1105,16 +1834,133 @@ export function registerSuperAdminRoutes(app: Express): void {
       res.status(400).json({ error: 'Payment ID, Tenant ID এবং সুস্পষ্ট নোট (কমপক্ষে ৪ অক্ষর) প্রয়োজন।' });
       return;
     }
-    const log = await recordAdminAuditLog({
-      adminId: auth.uid,
-      adminEmail: auth.email,
-      action: 'payment_correction_note',
-      targetType: 'payment',
-      targetId: paymentId,
-      reason,
-      metadata: { tenantId },
-    });
+    const { ctx } = await resolveDataContext(auth.rawToken);
+    const log = await recordAdminAuditLog(
+      {
+        adminId: auth.uid,
+        adminEmail: auth.email,
+        action: 'payment_correction_note',
+        targetType: 'payment',
+        targetId: paymentId,
+        reason,
+        metadata: { tenantId },
+      },
+      ctx
+    );
     res.json({ ok: true, log });
+  });
+
+  // Manual Billing Payment Channels Config (bKash / Nagad / Bank Numbers & Instructions)
+  app.get('/api/super-admin/billing-config', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const config = await getManualBillingConfig(ctx);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, config });
+    } catch {
+      res.status(500).json({ error: 'ম্যানুয়াল বিলিং সেটিংস লোড করা যায়নি।' });
+    }
+  });
+
+  app.put('/api/super-admin/billing-config', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const prev = await getManualBillingConfig(ctx);
+      const body = (req.body || {}) as Partial<ManualBillingConfig> & { reason?: string };
+      const reason = safeStr(body.reason, 240) || 'Updated manual billing payment channels';
+      const { config, storage } = await saveManualBillingConfig(body, auth.email, ctx);
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'manual_billing_config_updated',
+          targetType: 'billing',
+          targetId: 'manualBillingConfig',
+          previousValue: {
+            bkashEnabled: prev.bkash.enabled,
+            nagadEnabled: prev.nagad.enabled,
+            bankEnabled: prev.bankTransfer.enabled,
+          },
+          newValue: {
+            bkashEnabled: config.bkash.enabled,
+            nagadEnabled: config.nagad.enabled,
+            bankEnabled: config.bankTransfer.enabled,
+          },
+          reason,
+          metadata: { storage },
+        },
+        ctx
+      );
+      res.json({ ok: true, config, storage });
+    } catch {
+      res.status(500).json({ error: 'ম্যানুয়াল বিলিং সেটিংস সংরক্ষণ করা যায়নি।' });
+    }
+  });
+
+  // Subscription Plans Management
+  app.get('/api/super-admin/subscription-plans', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const plans = await getAllSubscriptionPlans(ctx);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, plans });
+    } catch {
+      res.status(500).json({ error: 'সাবস্ক্রিপশন প্ল্যান লোড করা যায়নি।' });
+    }
+  });
+
+  app.put('/api/super-admin/subscription-plans', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const incomingPlans = req.body?.plans as SubscriptionPlanConfig[] | undefined;
+    const reason = safeStr(req.body?.reason, 240) || 'Updated subscription plans';
+    if (!Array.isArray(incomingPlans) || incomingPlans.length === 0) {
+      res.status(400).json({ error: 'বৈধ সাবস্ক্রিপশন প্ল্যান তালিকা পাঠান।' });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const prev = await getAllSubscriptionPlans(ctx);
+      const { plans, storage } = await saveSubscriptionPlans(incomingPlans, auth.email, ctx);
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'subscription_plan_saved',
+          targetType: 'subscription',
+          targetId: 'subscriptionPlans',
+          previousValue: { count: prev.length, planIds: prev.map((p) => p.planId) },
+          newValue: { count: plans.length, planIds: plans.map((p) => p.planId) },
+          reason,
+          metadata: { storage },
+        },
+        ctx
+      );
+      res.json({ ok: true, plans, storage });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'সাবস্ক্রিপশন প্ল্যান সংরক্ষণ করা যায়নি।',
+      });
+    }
   });
 
   // Credit Packages Management (Server-Controlled, Historical Payments Preserved)
@@ -1135,7 +1981,7 @@ export function registerSuperAdminRoutes(app: Express): void {
   });
 
   app.put('/api/super-admin/packages', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, OPERATIONAL_ADMIN_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -1156,17 +2002,20 @@ export function registerSuperAdminRoutes(app: Express): void {
         ctx
       );
 
-      await recordAdminAuditLog({
-        adminId: auth.uid,
-        adminEmail: auth.email,
-        action: 'package_updated',
-        targetType: 'package',
-        targetId: 'creditPackages',
-        previousValue: { count: prevPackages.length },
-        newValue: { count: packages.length, packageIds: packages.map((p) => p.packageId) },
-        reason,
-        metadata: { storage },
-      });
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'package_updated',
+          targetType: 'package',
+          targetId: 'creditPackages',
+          previousValue: { count: prevPackages.length },
+          newValue: { count: packages.length, packageIds: packages.map((p) => p.packageId) },
+          reason,
+          metadata: { storage },
+        },
+        ctx
+      );
 
       res.json({ ok: true, packages, storage });
     } catch (err) {
@@ -1194,7 +2043,7 @@ export function registerSuperAdminRoutes(app: Express): void {
   });
 
   app.put('/api/super-admin/settings', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -1228,33 +2077,36 @@ export function registerSuperAdminRoutes(app: Express): void {
         ctx
       );
 
-      await recordAdminAuditLog({
-        adminId: auth.uid,
-        adminEmail: auth.email,
-        action: 'system_settings_updated',
-        targetType: 'setting',
-        targetId: 'platformSettings',
-        previousValue: {
-          maintenanceMode: previous.maintenanceMode,
-          registrationsOpen: previous.registrationsOpen,
-          globalAIEnabled: previous.globalAIEnabled,
-          salesAgentEnabled: previous.salesAgentEnabled,
-          assistantEnabled: previous.assistantEnabled,
-          assistantDailyLimit: previous.assistantDailyLimit,
-          assistantMonthlyLimit: previous.assistantMonthlyLimit,
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'system_settings_updated',
+          targetType: 'setting',
+          targetId: 'platformSettings',
+          previousValue: {
+            maintenanceMode: previous.maintenanceMode,
+            registrationsOpen: previous.registrationsOpen,
+            globalAIEnabled: previous.globalAIEnabled,
+            salesAgentEnabled: previous.salesAgentEnabled,
+            assistantEnabled: previous.assistantEnabled,
+            assistantDailyLimit: previous.assistantDailyLimit,
+            assistantMonthlyLimit: previous.assistantMonthlyLimit,
+          },
+          newValue: {
+            maintenanceMode: settings.maintenanceMode,
+            registrationsOpen: settings.registrationsOpen,
+            globalAIEnabled: settings.globalAIEnabled,
+            salesAgentEnabled: settings.salesAgentEnabled,
+            assistantEnabled: settings.assistantEnabled,
+            assistantDailyLimit: settings.assistantDailyLimit,
+            assistantMonthlyLimit: settings.assistantMonthlyLimit,
+          },
+          reason,
+          metadata: { storage },
         },
-        newValue: {
-          maintenanceMode: settings.maintenanceMode,
-          registrationsOpen: settings.registrationsOpen,
-          globalAIEnabled: settings.globalAIEnabled,
-          salesAgentEnabled: settings.salesAgentEnabled,
-          assistantEnabled: settings.assistantEnabled,
-          assistantDailyLimit: settings.assistantDailyLimit,
-          assistantMonthlyLimit: settings.assistantMonthlyLimit,
-        },
-        reason,
-        metadata: { storage },
-      });
+        ctx
+      );
 
       res.json({ ok: true, settings, storage });
     } catch {
@@ -1284,7 +2136,7 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
   });
 
-  // Super Admin Roster (Read + Audited Info)
+  // Super Admin Roster & RBAC Role Management
   app.get('/api/super-admin/admins', async (req: Request, res: Response) => {
     const auth = await verifySuperAdminRequest(req);
     if (!auth.ok) {
@@ -1293,7 +2145,7 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
     try {
       const { ctx } = await resolveDataContext(auth.rawToken);
-      const docs = await fsListCollection(ctx, 'admins', 50).catch(() => []);
+      const docs = await fsListCollection(ctx, 'admins', 80).catch(() => []);
       res.setHeader('Cache-Control', 'no-store');
       res.json({
         ok: true,
@@ -1303,12 +2155,257 @@ export function registerSuperAdminRoutes(app: Express): void {
           uid: String(d.uid || d.__id || ''),
           email: String(d.email || ''),
           label: String(d.label || 'Admin'),
+          role: normalizeAdminRole(d.role, 'super_admin'),
           addedBy: String(d.addedBy || ''),
           createdAt: String(d.createdAt || ''),
         })),
       });
     } catch {
       res.status(500).json({ error: 'অ্যাডমিন তালিকা লোড করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/super-admin/admins', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const uid = sanitizeDocId(safeStr(req.body?.uid, 128));
+    const email = safeStr(req.body?.email, 180).toLowerCase();
+    const label = safeStr(req.body?.label, 80) || 'Platform Admin';
+    const role: AdminRole = normalizeAdminRole(req.body?.role, 'admin');
+    const reason = safeStr(req.body?.reason, 240) || `Assigned ${role} role`;
+
+    if (!uid || !email.includes('@')) {
+      res.status(400).json({ error: 'সঠিক Firebase User UID এবং Email প্রদান করুন।' });
+      return;
+    }
+    if (email === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase()) {
+      res.status(400).json({ error: 'প্রাইমারি Super Admin ইতোমধ্যেই সর্বোচ্চ ক্ষমতায় রয়েছে।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const nowIso = new Date().toISOString();
+      await fsPatchDoc(ctx, `admins/${uid}`, {
+        uid,
+        email,
+        label,
+        role,
+        addedBy: auth.uid,
+        createdAt: fsTimestamp(nowIso),
+        updatedAt: fsTimestamp(nowIso),
+      });
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'admin_added',
+          targetType: 'admin',
+          targetId: uid,
+          newValue: { uid, email, label, role },
+          reason,
+        },
+        ctx
+      );
+      res.json({ ok: true, admin: { uid, email, label, role, addedBy: auth.uid, createdAt: nowIso } });
+    } catch {
+      res.status(500).json({ error: 'নতুন অ্যাডমিন যুক্ত করা যায়নি।' });
+    }
+  });
+
+  app.patch('/api/super-admin/admins/:uid', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const uid = sanitizeDocId(safeStr(req.params.uid, 128));
+    const nextRole = normalizeAdminRole(req.body?.role, 'admin');
+    const nextLabel = safeStr(req.body?.label, 80);
+    const reason = safeStr(req.body?.reason, 240) || `Updated admin role to ${nextRole}`;
+
+    if (!uid || uid === auth.uid) {
+      res.status(400).json({ error: 'নিজের রোল পরিবর্তন করা যাবে না।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const existing = await fsGetDoc(ctx, `admins/${uid}`);
+      if (!existing) {
+        res.status(404).json({ error: 'অ্যাডমিন রেকর্ড পাওয়া যায়নি।' });
+        return;
+      }
+      if (String(existing.email || '').toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase()) {
+        res.status(403).json({ error: 'প্রাইমারি Super Admin রোল পরিবর্তন করা যাবে না।' });
+        return;
+      }
+      const prevRole = normalizeAdminRole(existing.role, 'super_admin');
+      const nowIso = new Date().toISOString();
+      const patchData: Record<string, unknown> = { role: nextRole, updatedAt: fsTimestamp(nowIso) };
+      const mask = ['role', 'updatedAt'];
+      if (nextLabel) {
+        patchData.label = nextLabel;
+        mask.push('label');
+      }
+      await fsPatchDoc(ctx, `admins/${uid}`, patchData, mask);
+
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'admin_role_updated',
+          targetType: 'admin',
+          targetId: uid,
+          previousValue: { role: prevRole },
+          newValue: { role: nextRole },
+          reason,
+        },
+        ctx
+      );
+      res.json({ ok: true, uid, role: nextRole });
+    } catch {
+      res.status(500).json({ error: 'অ্যাডমিন রোল আপডেট করা যায়নি।' });
+    }
+  });
+
+  app.delete('/api/super-admin/admins/:uid', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const uid = sanitizeDocId(safeStr(req.params.uid, 128));
+    const reason = safeStr(req.body?.reason || req.query['reason'], 240) || 'Removed admin access';
+    if (!uid || uid === auth.uid) {
+      res.status(400).json({ error: 'নিজের অ্যাডমিন অ্যাক্সেস মুছে ফেলা যাবে না।' });
+      return;
+    }
+
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const existing = await fsGetDoc(ctx, `admins/${uid}`);
+      if (existing && String(existing.email || '').toLowerCase() === PRIMARY_SUPER_ADMIN_EMAIL.toLowerCase()) {
+        res.status(403).json({ error: 'প্রাইমারি Super Admin অপসারণ করা নিষিদ্ধ।' });
+        return;
+      }
+      await fsDeleteDoc(ctx, `admins/${uid}`);
+      await recordAdminAuditLog(
+        {
+          adminId: auth.uid,
+          adminEmail: auth.email,
+          action: 'admin_removed',
+          targetType: 'admin',
+          targetId: uid,
+          previousValue: existing ? { email: String(existing.email || ''), role: String(existing.role || '') } : null,
+          newValue: null,
+          reason,
+        },
+        ctx
+      );
+      res.json({ ok: true, uid });
+    } catch {
+      res.status(500).json({ error: 'অ্যাডমিন অপসারণ করা যায়নি।' });
+    }
+  });
+
+  // Admin Notifications Feed + Mark Read
+  const getNotificationsStatePath = () => path.resolve(process.cwd(), '.data', 'admin-notifications-read.json');
+  async function loadReadNotificationIds(ctx: ServerFirestoreContext | null): Promise<Set<string>> {
+    const ids = new Set<string>();
+    if (ctx) {
+      const doc = await fsGetDoc(ctx, 'systemConfig/adminNotificationsState').catch(() => null);
+      if (doc && Array.isArray(doc.readIds)) {
+        for (const id of doc.readIds) ids.add(String(id));
+      }
+    }
+    try {
+      const fp = getNotificationsStatePath();
+      if (fs.existsSync(fp)) {
+        const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as { readIds?: unknown[] };
+        if (Array.isArray(parsed?.readIds)) {
+          for (const id of parsed.readIds) ids.add(String(id));
+        }
+      }
+    } catch {
+      // Ignore
+    }
+    return ids;
+  }
+
+  app.get('/api/super-admin/notifications', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const [snapshot, readIds] = await Promise.all([
+        loadSuperAdminSnapshot(ctx),
+        loadReadNotificationIds(ctx),
+      ]);
+      const notifications = buildAdminNotifications({
+        clients: snapshot.clients,
+        payments: snapshot.payments,
+        readIds,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        unreadCount: notifications.filter((n) => !n.read).length,
+        notifications,
+      });
+    } catch {
+      res.status(500).json({ error: 'নোটিফিকেশন লোড করা যায়নি।' });
+    }
+  });
+
+  app.post('/api/super-admin/notifications/read', async (req: Request, res: Response) => {
+    const auth = await verifySuperAdminRequest(req, ALL_ADMIN_ROLES);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const incomingIds = Array.isArray(req.body?.notificationIds)
+      ? (req.body.notificationIds as unknown[]).map((v) => String(v).slice(0, 140)).filter(Boolean)
+      : [];
+    if (incomingIds.length === 0) {
+      res.status(400).json({ error: 'notificationIds তালিকা প্রয়োজন।' });
+      return;
+    }
+    try {
+      const { ctx } = await resolveDataContext(auth.rawToken);
+      const current = await loadReadNotificationIds(ctx);
+      for (const id of incomingIds) current.add(id);
+      const trimmed = Array.from(current).slice(-400);
+      const nowIso = new Date().toISOString();
+
+      let savedFs = false;
+      if (ctx) {
+        try {
+          await fsPatchDoc(ctx, 'systemConfig/adminNotificationsState', {
+            readIds: trimmed,
+            updatedBy: auth.email,
+            updatedAt: fsTimestamp(nowIso),
+          });
+          savedFs = true;
+        } catch {
+          savedFs = false;
+        }
+      }
+      if (!savedFs) {
+        const fp = getNotificationsStatePath();
+        const dir = path.dirname(fp);
+        if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(fp, JSON.stringify({ readIds: trimmed, updatedAt: nowIso }), { encoding: 'utf8', mode: 0o600 });
+      }
+      res.json({ ok: true, readCount: trimmed.length });
+    } catch {
+      res.status(500).json({ error: 'নোটিফিকেশন আপডেট করা যায়নি।' });
     }
   });
 
@@ -1334,7 +2431,7 @@ export function registerSuperAdminRoutes(app: Express): void {
   });
 
   app.put('/api/super-admin/ai-settings', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -1450,7 +2547,7 @@ export function registerSuperAdminRoutes(app: Express): void {
   });
 
   app.put('/api/super-admin/sales-config', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -1548,7 +2645,7 @@ export function registerSuperAdminRoutes(app: Express): void {
   });
 
   app.post('/api/super-admin/support-requests/:ticketId/status', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, ALL_ADMIN_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -1600,9 +2697,9 @@ export function registerSuperAdminRoutes(app: Express): void {
     }
   });
 
-  // ---- Platform API Credentials Vault (AES-256-GCM Encrypted Server-Side; NEVER returns plaintext secrets) ----
+  // ---- Platform API Credentials Vault (Super Admin Only!) ----
   app.get('/api/super-admin/api-credentials', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;
@@ -1630,7 +2727,7 @@ export function registerSuperAdminRoutes(app: Express): void {
   });
 
   app.put('/api/super-admin/api-credentials', async (req: Request, res: Response) => {
-    const auth = await verifySuperAdminRequest(req);
+    const auth = await verifySuperAdminRequest(req, SUPER_ADMIN_ONLY_ROLES);
     if (!auth.ok) {
       res.status(auth.status).json({ error: auth.error });
       return;

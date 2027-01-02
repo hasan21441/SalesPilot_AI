@@ -12,10 +12,13 @@ export interface PublicSystemStatus {
   assistantEnabled: boolean;
 }
 
+export type AdminRole = 'super_admin' | 'admin' | 'support_admin';
+
 export interface SuperAdminIdentity {
   ok: true;
   uid: string;
   email: string;
+  role: AdminRole;
   authMethod: 'custom_claim' | 'env_allowlist' | 'firestore_admin';
   adminSdkConfigured: boolean;
   primaryAdminEmail: string;
@@ -29,10 +32,20 @@ export interface SuperAdminTenantSummary {
   email: string;
   phone: string;
   planId: 'starter' | 'growth' | 'business';
-  status: 'active' | 'suspended';
+  subscriptionPlanId?: string;
+  subscriptionPlanName?: string;
+  subscriptionStatus?: 'active' | 'pending' | 'expired' | 'cancelled' | 'suspended';
+  subscriptionBillingCycle?: 'monthly' | 'yearly';
+  subscriptionStartedAt?: string;
+  subscriptionExpiresAt?: string;
+  maxFacebookPages?: number;
+  aiMonthlyLimit?: number;
+  status: 'active' | 'suspended' | 'deleted';
+  deletedAt?: string;
   availableCredits: number;
   totalPurchased: number;
   totalBonusCredits: number;
+  totalManualCreditsAdded?: number;
   totalUsed: number;
   unlimitedAI: boolean;
   unlimitedAIUntil: string;
@@ -40,7 +53,10 @@ export interface SuperAdminTenantSummary {
   connectedPagesCount: number;
   facebookConnected: boolean;
   totalOrdersCount: number;
+  conversationsCount?: number;
   aiRepliesCount: number;
+  groqRequestsCount?: number;
+  groqTokensUsed?: number;
   lastLoginAt: string;
   createdAt: string;
   updatedAt: string;
@@ -85,6 +101,7 @@ export interface UserManagementKpis {
   totalClients: number;
   activeClients: number;
   suspendedClients: number;
+  deletedClients?: number;
   newUsersToday: number;
   newUsersThisMonth: number;
   freePlanUsers: number;
@@ -96,17 +113,26 @@ export interface SuperAdminPaymentRow {
   tenantId: string;
   businessName: string;
   ownerEmail: string;
-  gateway: 'uddoktapay' | 'bkash';
+  customerName?: string;
+  senderNumber?: string;
+  gateway: 'uddoktapay' | 'bkash' | 'bkash_manual' | 'nagad_manual' | 'bank_manual';
   packageId: string;
+  paymentTargetType?: 'credits' | 'subscription';
+  subscriptionPlanId?: string;
+  billingCycle?: 'monthly' | 'yearly';
   credits: number;
   amount: number;
   currency: 'BDT';
   paymentReference: string;
   gatewayTransactionId: string;
-  paymentStatus: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled' | 'expired';
+  paymentStatus: 'pending' | 'processing' | 'completed' | 'rejected' | 'failed' | 'cancelled' | 'expired';
   statusReason: string;
+  rejectionReason?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
   verifiedAt: string;
   createdAt: string;
+  duplicateTxFlag?: boolean;
 }
 
 export interface SuperAdminCreditTxRow {
@@ -148,38 +174,75 @@ export interface VerifiedRevenueSummary {
   dailyRevenue: number;
   weeklyRevenue: number;
   monthlyRevenue: number;
+  yearlyRevenue?: number;
+  pendingAmountBdt?: number;
+  rejectedAmountBdt?: number;
   completedCount: number;
   pendingCount: number;
+  rejectedCount?: number;
   failedCount: number;
   cancelledCount: number;
   byGateway: Array<{ gateway: string; revenue: number; count: number }>;
   byPackage: Array<{ packageId: string; revenue: number; count: number; creditsSold: number }>;
+  byPlan?: Array<{ planId: string; revenue: number; count: number }>;
 }
 
 export interface SuperAdminOverviewPayload {
   totalClients: number;
   activeClients: number;
   suspendedClients: number;
+  deletedClients?: number;
+  activeSubscriptions?: number;
+  expiredSubscriptions?: number;
   totalConnectedPages: number;
   totalAIReplies: number;
+  totalAIConversations?: number;
+  totalGroqRequests?: number;
+  totalGroqTokens?: number;
   totalCreditsSold: number;
   totalCreditsConsumed: number;
   totalCreditsRemaining: number;
+  totalBonusCreditsGranted?: number;
+  totalManualCreditsAdded?: number;
   totalPaymentTransactions: number;
   totalVerifiedRevenue: number;
   dailyRevenue: number;
   weeklyRevenue: number;
   monthlyRevenue: number;
+  yearlyRevenue?: number;
   pendingPayments: number;
+  approvedPayments?: number;
+  rejectedPayments?: number;
   failedPayments: number;
   cancelledPayments: number;
   gatewayBreakdown: Array<{ gateway: string; revenue: number; count: number }>;
   packageBreakdown: Array<{ packageId: string; revenue: number; count: number; creditsSold: number }>;
+  planBreakdown?: Array<{ planId: string; revenue: number; count: number }>;
   revenueSeries: Array<{ date: string; revenue: number; transactions: number }>;
   clientGrowthSeries: Array<{ date: string; clients: number }>;
   creditUsageSeries: Array<{ date: string; consumed: number; purchased: number }>;
   recentRegistrations: SuperAdminTenantSummary[];
   recentTransactions: SuperAdminPaymentRow[];
+}
+
+export interface TenantSubscriptionRecord {
+  subscriptionId: string;
+  tenantId: string;
+  planId: string;
+  planName: string;
+  billingCycle: 'monthly' | 'yearly';
+  status: 'active' | 'pending' | 'expired' | 'cancelled' | 'suspended';
+  startedAt: string;
+  expiresAt: string;
+  priceBdt: number;
+  includedCredits: number;
+  maxFacebookPages: number;
+  aiMonthlyLimit: number;
+  action: string;
+  reason?: string;
+  paymentId?: string;
+  updatedBy: string;
+  createdAt: string;
 }
 
 export interface SuperAdminClientDetail {
@@ -193,7 +256,17 @@ export interface SuperAdminClientDetail {
     email: string;
     phone: string;
     planId: 'starter' | 'growth' | 'business';
-    status: 'active' | 'suspended';
+    subscriptionPlanId?: string;
+    subscriptionPlanName?: string;
+    subscriptionStatus?: 'active' | 'pending' | 'expired' | 'cancelled' | 'suspended';
+    subscriptionBillingCycle?: 'monthly' | 'yearly';
+    subscriptionStartedAt?: string;
+    subscriptionExpiresAt?: string;
+    maxFacebookPages?: number;
+    aiMonthlyLimit?: number;
+    status: 'active' | 'suspended' | 'deleted';
+    deletedAt?: string;
+    adminNote?: string;
     balanceBdt: number;
     unlimitedAI: boolean;
     unlimitedAIUntil: string;
@@ -213,15 +286,41 @@ export interface SuperAdminClientDetail {
   };
   creditTransactions: SuperAdminCreditTxRow[];
   payments: SuperAdminPaymentRow[];
+  subscriptions?: TenantSubscriptionRecord[];
   pages: Array<{
     pageId: string;
     pageName: string;
+    pagePicture?: string;
     pageCategory: string;
     connectionStatus: string;
     aiAgentEnabled: boolean;
     lastTokenValidationAt: string;
     connectedAt: string;
   }>;
+  orders?: Array<{
+    orderId: string;
+    orderNumber: string;
+    customerName: string;
+    phone: string;
+    productSummary: string;
+    quantity: number;
+    totalAmount: number;
+    status: string;
+    channel: string;
+    createdAt: string;
+  }>;
+  conversations?: Array<{
+    conversationId: string;
+    pageId: string;
+    channel: string;
+    customerName: string;
+    lastMessageText: string;
+    lastMessageSender: string;
+    aiEnabled: boolean;
+    pauseReason: string;
+    lastMessageAt: string;
+  }>;
+  auditLogs?: AuditLogEntry[];
   orderStats: {
     totalOrders: number;
     delivered: number;
@@ -246,6 +345,71 @@ export interface CreditPackageItem {
   originalPriceBdt?: number;
   discountPercent?: number;
   promoLabel?: string;
+}
+
+export interface ManualBillingConfig {
+  manualEnabled: boolean;
+  bkash: {
+    enabled: boolean;
+    number: string;
+    accountType: 'Personal' | 'Agent' | 'Merchant';
+    accountName: string;
+  };
+  nagad: {
+    enabled: boolean;
+    number: string;
+    accountType: 'Personal' | 'Agent' | 'Merchant';
+    accountName: string;
+  };
+  bankTransfer: {
+    enabled: boolean;
+    bankName: string;
+    accountName: string;
+    accountNumber: string;
+    branch: string;
+    routingNumber: string;
+  };
+  instructionsBn: string;
+  instructionsEn: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface SubscriptionPlanConfig {
+  planId: string;
+  name: string;
+  nameBn: string;
+  monthlyPriceBdt: number;
+  yearlyPriceBdt: number;
+  includedCredits: number;
+  durationDays: number;
+  maxFacebookPages: number;
+  aiMonthlyLimit: number;
+  features: string[];
+  popular?: boolean;
+  active: boolean;
+  sortOrder: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface AdminNotificationItem {
+  notificationId: string;
+  type:
+    | 'new_user'
+    | 'pending_payment'
+    | 'approved_payment'
+    | 'rejected_payment'
+    | 'expired_subscription'
+    | 'low_credit'
+    | 'suspicious_activity';
+  severity: 'info' | 'warning' | 'critical' | 'success';
+  title: string;
+  message: string;
+  tenantId: string;
+  targetPath: string;
+  createdAt: string;
+  read: boolean;
 }
 
 export interface PlatformSystemSettings {
@@ -291,6 +455,7 @@ export interface SuperAdminRosterPayload {
     uid: string;
     email: string;
     label: string;
+    role: AdminRole;
     addedBy: string;
     createdAt: string;
   }>;
@@ -397,13 +562,25 @@ export function fetchSuperAdminOverview(user: User): Promise<{
   return requestJson(user, '/api/super-admin/overview');
 }
 
-export function fetchSuperAdminClients(user: User): Promise<{
+export function fetchSuperAdminClients(
+  user: User,
+  params?: { search?: string; plan?: string; status?: string; sort?: string; page?: number; limit?: number }
+): Promise<{
   ok: true;
   usingAdminSdk: boolean;
   clients: SuperAdminTenantSummary[];
+  pagination?: { page: number; limit: number; total: number; totalPages: number };
   kpis?: UserManagementKpis;
 }> {
-  return requestJson(user, '/api/super-admin/clients');
+  const qs = new URLSearchParams();
+  if (params?.search) qs.set('search', params.search);
+  if (params?.plan && params.plan !== 'all') qs.set('plan', params.plan);
+  if (params?.status && params.status !== 'all') qs.set('status', params.status);
+  if (params?.sort) qs.set('sort', params.sort);
+  if (params?.page) qs.set('page', String(params.page));
+  if (params?.limit) qs.set('limit', String(params.limit));
+  const query = qs.toString();
+  return requestJson(user, query ? `/api/super-admin/clients?${query}` : '/api/super-admin/clients');
 }
 
 export function fetchSuperAdminClientDetail(
@@ -411,6 +588,17 @@ export function fetchSuperAdminClientDetail(
   tenantId: string
 ): Promise<SuperAdminClientDetail> {
   return requestJson(user, `/api/super-admin/clients/${encodeURIComponent(tenantId)}`);
+}
+
+export function editClientProfile(
+  user: User,
+  tenantId: string,
+  payload: { ownerName?: string; businessName?: string; phone?: string; adminNote?: string; reason?: string }
+): Promise<{ ok: true; tenantId: string }> {
+  return requestJson(user, `/api/super-admin/clients/${encodeURIComponent(tenantId)}`, {
+    method: 'PATCH',
+    body: payload,
+  });
 }
 
 export function updateClientStatus(
@@ -425,6 +613,46 @@ export function updateClientStatus(
   });
 }
 
+export function softDeleteClient(
+  user: User,
+  tenantId: string,
+  reason: string
+): Promise<{ ok: true; tenantId: string; status: 'deleted'; deletedAt: string }> {
+  return requestJson(user, `/api/super-admin/clients/${encodeURIComponent(tenantId)}/soft-delete`, {
+    method: 'POST',
+    body: { reason },
+  });
+}
+
+export function recoverClient(
+  user: User,
+  tenantId: string,
+  reason?: string
+): Promise<{ ok: true; tenantId: string; status: 'active' }> {
+  return requestJson(user, `/api/super-admin/clients/${encodeURIComponent(tenantId)}/recover`, {
+    method: 'POST',
+    body: { reason },
+  });
+}
+
+export function permanentlyDeleteClient(
+  user: User,
+  tenantId: string,
+  payload: { reason: string; confirmText: string }
+): Promise<{
+  ok: true;
+  tenantId: string;
+  revokedFbCount: number;
+  revokedIgCount: number;
+  authAccountDeleted: boolean;
+  authDeleteNote: string;
+}> {
+  return requestJson(user, `/api/super-admin/clients/${encodeURIComponent(tenantId)}`, {
+    method: 'DELETE',
+    body: payload,
+  });
+}
+
 export function updateClientPlan(
   user: User,
   tenantId: string,
@@ -432,9 +660,29 @@ export function updateClientPlan(
     planId: 'starter' | 'growth' | 'business';
     reason: string;
     allocateCredits?: number;
+    billingCycle?: 'monthly' | 'yearly';
   }
 ): Promise<{ ok: true; tenantId: string; planId: 'starter' | 'growth' | 'business' }> {
   return requestJson(user, `/api/super-admin/clients/${encodeURIComponent(tenantId)}/plan`, {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function updateClientSubscription(
+  user: User,
+  tenantId: string,
+  payload: {
+    action: 'assign' | 'upgrade' | 'downgrade' | 'extend' | 'cancel' | 'activate';
+    planId: string;
+    billingCycle?: 'monthly' | 'yearly';
+    durationDays?: number;
+    allocateCredits?: number;
+    customExpiresAt?: string;
+    reason: string;
+  }
+): Promise<{ ok: true; subscription: TenantSubscriptionRecord }> {
+  return requestJson(user, `/api/super-admin/clients/${encodeURIComponent(tenantId)}/subscription`, {
     method: 'POST',
     body: payload,
   });
@@ -573,13 +821,81 @@ export async function downloadCreditsLedgerCsv(
   window.setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 
-export function fetchSuperAdminPayments(user: User): Promise<{
+export function fetchSuperAdminPayments(
+  user: User,
+  filters?: { from?: string; to?: string; gateway?: string; status?: string; search?: string }
+): Promise<{
   ok: true;
   usingAdminSdk: boolean;
   payments: SuperAdminPaymentRow[];
   revenue: VerifiedRevenueSummary;
 }> {
-  return requestJson(user, '/api/super-admin/payments');
+  const qs = new URLSearchParams();
+  if (filters?.from) qs.set('from', filters.from);
+  if (filters?.to) qs.set('to', filters.to);
+  if (filters?.gateway && filters.gateway !== 'all') qs.set('gateway', filters.gateway);
+  if (filters?.status && filters.status !== 'all') qs.set('status', filters.status);
+  if (filters?.search) qs.set('search', filters.search);
+  const queryStr = qs.toString();
+  return requestJson(user, queryStr ? `/api/super-admin/payments?${queryStr}` : '/api/super-admin/payments');
+}
+
+export async function downloadRevenueCsv(
+  user: User,
+  filters?: { from?: string; to?: string; gateway?: string; status?: string; search?: string }
+): Promise<void> {
+  const qs = new URLSearchParams();
+  if (filters?.from) qs.set('from', filters.from);
+  if (filters?.to) qs.set('to', filters.to);
+  if (filters?.gateway && filters.gateway !== 'all') qs.set('gateway', filters.gateway);
+  if (filters?.status && filters.status !== 'all') qs.set('status', filters.status);
+  if (filters?.search) qs.set('search', filters.search);
+  const headers = await getBearerHeaders(user);
+  const queryStr = qs.toString();
+  const res = await fetch(
+    queryStr ? `/api/super-admin/payments/export-csv?${queryStr}` : '/api/super-admin/payments/export-csv',
+    { method: 'GET', headers, cache: 'no-store' }
+  );
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data?.error || 'রেভিনিউ CSV ডাউনলোড করা যায়নি।');
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = /filename="([^"]+)"/i.exec(disposition);
+  const filename = match ? match[1] : `salespilot-revenue-${new Date().toISOString().slice(0, 10)}.csv`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export function approveManualPayment(
+  user: User,
+  paymentId: string,
+  tenantId: string,
+  note?: string
+): Promise<{ ok: true; outcome: { code: string; creditsAdded?: number; message?: string } }> {
+  return requestJson(user, `/api/super-admin/payments/${encodeURIComponent(paymentId)}/approve`, {
+    method: 'POST',
+    body: { tenantId, note },
+  });
+}
+
+export function rejectManualPaymentApi(
+  user: User,
+  paymentId: string,
+  tenantId: string,
+  reason: string
+): Promise<{ ok: true; paymentId: string; status: 'rejected' }> {
+  return requestJson(user, `/api/super-admin/payments/${encodeURIComponent(paymentId)}/reject`, {
+    method: 'POST',
+    body: { tenantId, reason },
+  });
 }
 
 export function reverifyPaymentServer(
@@ -602,6 +918,38 @@ export function addPaymentCorrectionNote(
   return requestJson(user, `/api/super-admin/payments/${encodeURIComponent(paymentId)}/note`, {
     method: 'POST',
     body: { tenantId, reason },
+  });
+}
+
+export function fetchManualBillingConfig(user: User): Promise<{ ok: true; config: ManualBillingConfig }> {
+  return requestJson(user, '/api/super-admin/billing-config');
+}
+
+export function saveManualBillingConfigApi(
+  user: User,
+  config: Partial<ManualBillingConfig> & { reason?: string }
+): Promise<{ ok: true; config: ManualBillingConfig; storage: string }> {
+  return requestJson(user, '/api/super-admin/billing-config', {
+    method: 'PUT',
+    body: config,
+  });
+}
+
+export function fetchSubscriptionPlans(user: User): Promise<{
+  ok: true;
+  plans: SubscriptionPlanConfig[];
+}> {
+  return requestJson(user, '/api/super-admin/subscription-plans');
+}
+
+export function saveSubscriptionPlansApi(
+  user: User,
+  plans: SubscriptionPlanConfig[],
+  reason?: string
+): Promise<{ ok: true; plans: SubscriptionPlanConfig[]; storage: string }> {
+  return requestJson(user, '/api/super-admin/subscription-plans', {
+    method: 'PUT',
+    body: { plans, reason },
   });
 }
 
@@ -655,6 +1003,56 @@ export function fetchSuperAdminAuditLogs(
 
 export function fetchSuperAdminRoster(user: User): Promise<SuperAdminRosterPayload> {
   return requestJson(user, '/api/super-admin/admins');
+}
+
+export function addPlatformAdmin(
+  user: User,
+  payload: { uid: string; email: string; label?: string; role: AdminRole; reason?: string }
+): Promise<{ ok: true; admin: { uid: string; email: string; label: string; role: AdminRole; addedBy: string; createdAt: string } }> {
+  return requestJson(user, '/api/super-admin/admins', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export function updatePlatformAdminRole(
+  user: User,
+  uid: string,
+  payload: { role: AdminRole; label?: string; reason?: string }
+): Promise<{ ok: true; uid: string; role: AdminRole }> {
+  return requestJson(user, `/api/super-admin/admins/${encodeURIComponent(uid)}`, {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function removePlatformAdmin(
+  user: User,
+  uid: string,
+  reason?: string
+): Promise<{ ok: true; uid: string }> {
+  return requestJson(user, `/api/super-admin/admins/${encodeURIComponent(uid)}`, {
+    method: 'DELETE',
+    body: { reason },
+  });
+}
+
+export function fetchAdminNotifications(user: User): Promise<{
+  ok: true;
+  unreadCount: number;
+  notifications: AdminNotificationItem[];
+}> {
+  return requestJson(user, '/api/super-admin/notifications');
+}
+
+export function markAdminNotificationsRead(
+  user: User,
+  notificationIds: string[]
+): Promise<{ ok: true; readCount: number }> {
+  return requestJson(user, '/api/super-admin/notifications/read', {
+    method: 'POST',
+    body: { notificationIds },
+  });
 }
 
 export type AIProviderId = 'openai' | 'groq' | 'gemini';
